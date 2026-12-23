@@ -1,0 +1,33 @@
+[package]
+name = "doppler"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
+rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
+nexrad-data = { version = "1.0", default-features = false }
+nexrad-decode = { version = "1.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+earcutr = "0.4"
+jiff = { version = "0.2", features = ["serde"] }
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[package.metadata.rune.bundle]
+name = "Doppler"
+id = "dev.doppler.Doppler"
+icon = "assets/icon.png"
+category = "public.app-category.weather"
