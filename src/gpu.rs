@@ -17,7 +17,8 @@ use rune_gpu::{
 
 use crate::State;
 use crate::alerts::Warning;
-use crate::geo::{Camera, ORIGIN, RANGE_M, SITES};
+use crate::geo::{Camera, ORIGIN, Point, RANGE_M, SITES};
+use crate::palette::{Moment, Product};
 use crate::sweep::Sweep;
 
 /// The effect slot the map paints.
@@ -38,6 +39,7 @@ struct View {
     b: [f32; 4],
     c: [f32; 4],
     d: [f32; 4],
+    e: [f32; 4],
 }
 
 /// How one kind of line is drawn. Widths are in points.
@@ -106,7 +108,8 @@ struct Engine {
     segments: Buffer,
     cells: Vec<Cell>,
     sites: Buffer,
-    sweep: Option<SweepTexture>,
+    /// Sweeps already uploaded, so a loop uploads each of its frames once.
+    sweeps: Vec<SweepTexture>,
     shapes: Option<Shapes>,
 }
 
@@ -122,7 +125,11 @@ impl Engine {
         };
         let radar_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("radar"),
-            entries: &[texture(0, TextureSampleType::Uint), texture(1, TextureSampleType::Float { filterable: false })],
+            entries: &[
+                texture(0, TextureSampleType::Uint),
+                texture(1, TextureSampleType::Float { filterable: false }),
+                texture(2, TextureSampleType::Sint),
+            ],
         });
         let (header, rest) = BASEMAP.split_at(16);
         let count = |i: usize| u32::from_le_bytes(header[i * 4..][..4].try_into().expect("four bytes")) as usize;
@@ -140,16 +147,16 @@ impl Engine {
             segments: buffer(device, segments, BufferUsages::VERTEX),
             cells: bytemuck::pod_collect_to_vec(cells),
             sites: buffer(device, cast_slice(&sites), BufferUsages::VERTEX),
-            sweep: None,
+            sweeps: Vec::new(),
             shapes: None,
         }
     }
 
     fn prepare(&mut self, device: &Device, queue: &Queue, sweep: Option<&Arc<Sweep>>, warnings: &Arc<Vec<Warning>>) {
-        match sweep {
-            None => self.sweep = None,
-            Some(sweep) if self.sweep.as_ref().is_some_and(|s| Arc::ptr_eq(&s.sweep, sweep)) => {}
-            Some(sweep) => self.sweep = Some(self.upload(device, queue, sweep)),
+        // One nothing else holds has been replaced, or has left the loop.
+        self.sweeps.retain(|s| Arc::strong_count(&s.sweep) > 1);
+        if let Some(sweep) = sweep.filter(|sweep| self.sweeps.iter().all(|s| !Arc::ptr_eq(&s.sweep, sweep))) {
+            self.sweeps.push(self.upload(device, queue, sweep));
         }
         if self.shapes.as_ref().is_none_or(|s| !Arc::ptr_eq(&s.of, warnings)) {
             self.shapes = Some(Shapes::new(device, warnings));
@@ -176,13 +183,18 @@ impl Engine {
             texture.create_view(&Default::default())
         };
         let codes = texture("codes", TextureFormat::R8Uint, f.gates, f.rows, &sweep.codes);
-        let colors = texture("colors", TextureFormat::Rgba8Unorm, 256, 1, cast_slice(&sweep.product.table(f.scale, f.offset)));
+        let colors = texture("colors", TextureFormat::Rgba8Unorm, 256, 1, cast_slice(&Product::table_of(sweep.moment)));
+        let folds = match sweep.folds.as_slice() {
+            [] => texture("folds", TextureFormat::R8Sint, 1, 1, &[0]),
+            folds => texture("folds", TextureFormat::R8Sint, f.gates, f.rows, cast_slice(folds)),
+        };
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("radar"),
             layout: &self.radar_layout,
             entries: &[
                 BindGroupEntry { binding: 0, resource: BindingResource::TextureView(&codes) },
                 BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&colors) },
+                BindGroupEntry { binding: 2, resource: BindingResource::TextureView(&folds) },
             ],
         });
         SweepTexture { sweep: sweep.clone(), group }
@@ -239,7 +251,7 @@ impl Engine {
         pass.set_index_buffer(self.land_indices.slice(..), IndexFormat::Uint32);
         pass.draw_indexed(0..self.land_count, 0, 0..1);
 
-        if let Some(texture) = &self.sweep {
+        if let Some(texture) = scene.sweep.and_then(|sweep| self.sweeps.iter().find(|s| Arc::ptr_eq(&s.sweep, sweep))) {
             self.radar(pass, texture, pipelines, scene, base);
         }
 
@@ -291,18 +303,30 @@ impl Engine {
         }
         dots(12.0, [0.03, 0.04, 0.06, 0.85], current..current + 1);
         dots(8.0, [1.0, 1.0, 1.0, 1.0], current..current + 1);
+        if let Some([x, y]) = scene.here.map(Point::local) {
+            let anchor = SITES[0].at.local();
+            pen.dot(pass, [x, y], anchor, 19.0, [0.25, 0.56, 1.0, 0.25]);
+            pen.dot(pass, [x, y], anchor, 13.0, [1.0, 1.0, 1.0, 1.0]);
+            pen.dot(pass, [x, y], anchor, 9.0, [0.16, 0.5, 1.0, 1.0]);
+        }
     }
 
     fn radar(&self, pass: &mut RenderPass<'_>, texture: &SweepTexture, pipelines: &Pipelines, scene: &Scene<'_>, base: View) {
         let (sweep, site, camera) = (&texture.sweep, scene.site, scene.camera);
         let lat = site.at.lat().to_radians();
         let f = sweep.format;
+        let (lo, hi) = scene.product.table_range();
+        // From the radar's units to steps along the colour table.
+        let steps = scene.product.per_unit() * 255.0 / (hi - lo);
+        let per_code = steps / f.scale;
+        let [east, north] = scene.motion.map(|v| v * steps);
         let view = View {
             center: [(camera.center.x - site.at.x) as f32, (camera.center.y - site.at.y) as f32],
             a: [scene.opacity, scene.smooth as u32 as f32],
             b: [lat.sin() as f32, lat.cos() as f32, lat.tan().asinh().exp() as f32, sweep.elevation_deg.to_radians()],
             c: [f.rows as f32, f.gates as f32, f.first_gate_m, f.gate_m],
-            d: [(1.0 / (base.scale as f64 * camera.center.per_metre())) as f32, RANGE_M as f32, 0.0, 0.0],
+            d: [(1.0 / (base.scale as f64 * camera.center.per_metre())) as f32, RANGE_M as f32, if scene.unfold { f.interval } else { 0.0 }, (sweep.moment == Moment::Velocity) as u32 as f32],
+            e: [per_code, -f.offset * per_code - lo * 255.0 / (hi - lo), east, north],
             ..base
         };
         pass.set_pipeline(&pipelines.radar);
@@ -324,6 +348,14 @@ impl Pen<'_> {
         pass.set_pipeline(&self.pipelines.line);
         let view = View { a: [stroke.width * self.density, stroke.round as u32 as f32], b: stroke.color, ..self.base };
         pass.set_immediates(0, bytemuck::bytes_of(&view));
+    }
+
+    /// A dot at `at`, drawn by shifting the camera so that `anchor`, the first instance in the
+    /// bound buffer, lands there.
+    fn dot(&self, pass: &mut RenderPass<'_>, at: [f32; 2], anchor: [f32; 2], width: f32, color: [f32; 4]) {
+        let center = [0, 1].map(|i| self.base.center[i] - at[i] + anchor[i]);
+        Pen { pipelines: self.pipelines, base: View { center, ..self.base }, density: self.density }.pick(pass, &Stroke { width, color, round: true });
+        pass.draw(0..4, 0..1);
     }
 
     fn fill(&self, pass: &mut RenderPass<'_>, color: [f32; 4]) {
@@ -353,7 +385,7 @@ impl Shapes {
         }
     }
 
-    /// Least urgent first, so a tornado warning is never under a flood; the selected one on top.
+    /// Least urgent first, so a tornado warning is never under a thunderstorm's; the selected one on top.
     fn draw(&self, pass: &mut RenderPass<'_>, pen: &Pen<'_>, selected: Option<&str>) {
         if self.of.is_empty() {
             return;
@@ -386,6 +418,12 @@ struct Scene<'a> {
     site: &'static crate::geo::Site,
     hovered_site: Option<&'static crate::geo::Site>,
     selected: Option<&'a str>,
+    sweep: Option<&'a Arc<Sweep>>,
+    product: Product,
+    unfold: bool,
+    /// The storm motion taken off velocities, in metres per second east and north.
+    motion: [f32; 2],
+    here: Option<Point>,
     opacity: f32,
     smooth: bool,
     /// Pixels per point.
@@ -422,6 +460,11 @@ impl Compositor<State> for Map {
                 site: state.site,
                 hovered_site: state.hovered_site,
                 selected: state.selected.as_deref(),
+                sweep: state.sweep(),
+                product: state.product,
+                unfold: state.unfold,
+                motion: state.motion_removed(),
+                here: state.here,
                 opacity: state.radar_opacity(),
                 smooth: state.smooth,
                 density: site.scale,

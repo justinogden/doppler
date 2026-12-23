@@ -3,55 +3,84 @@
 /// A value and its sRGB colour with straight alpha.
 type Stop = (f32, [u8; 4]);
 
+/// What the radar measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    Reflectivity,
+    Velocity,
+    Correlation,
+}
+
+/// What the map shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Product {
     Reflectivity,
     Velocity,
+    StormRelative,
+    Correlation,
 }
 
 impl Product {
-    pub const ALL: [Product; 2] = [Product::Reflectivity, Product::Velocity];
+    pub const ALL: [Product; 4] = [Product::Reflectivity, Product::Velocity, Product::StormRelative, Product::Correlation];
+
+    pub fn moment(self) -> Moment {
+        match self {
+            Product::Reflectivity => Moment::Reflectivity,
+            Product::Velocity | Product::StormRelative => Moment::Velocity,
+            Product::Correlation => Moment::Correlation,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Product::Reflectivity => "Reflectivity",
             Product::Velocity => "Velocity",
+            Product::StormRelative => "Storm relative",
+            Product::Correlation => "Correlation",
         }
     }
 
     pub fn unit(self) -> &'static str {
         match self {
             Product::Reflectivity => "dBZ",
-            Product::Velocity => "kt",
+            Product::Velocity | Product::StormRelative => "kt",
+            Product::Correlation => "CC",
         }
     }
 
-    /// Converts the radar's own unit (dBZ, m/s) to the one shown.
-    pub fn display(self, value: f32) -> f32 {
+    /// Display units per unit of the radar's own (dBZ, m/s, ratio).
+    pub fn per_unit(self) -> f32 {
+        if self.moment() == Moment::Velocity { 1.943_844 } else { 1.0 }
+    }
+
+    /// A value in display units, as text.
+    pub fn format(self, value: f32) -> String {
         match self {
-            Product::Reflectivity => value,
-            Product::Velocity => value * 1.943_844,
+            Product::Correlation => format!("{value:.2}"),
+            _ => format!("{value:.0} {}", self.unit()),
         }
     }
 
     /// The values at the legend's ends, in display units.
     pub fn range(self) -> (f32, f32) {
-        match self {
-            Product::Reflectivity => (5.0, 75.0),
-            Product::Velocity => (-100.0, 100.0),
+        match self.moment() {
+            Moment::Reflectivity => (5.0, 75.0),
+            Moment::Velocity => (-100.0, 100.0),
+            Moment::Correlation => (0.3, 1.05),
         }
     }
 
-    pub fn ticks(self) -> &'static [i32] {
-        match self {
-            Product::Reflectivity => &[10, 20, 30, 40, 50, 60, 70],
-            Product::Velocity => &[-75, -50, -25, 0, 25, 50, 75],
+    pub fn ticks(self) -> &'static [f32] {
+        match self.moment() {
+            Moment::Reflectivity => &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0],
+            Moment::Velocity => &[-75.0, -50.0, -25.0, 0.0, 25.0, 50.0, 75.0],
+            Moment::Correlation => &[0.4, 0.6, 0.8, 0.9, 1.0],
         }
     }
 
     fn stops(self) -> &'static [Stop] {
-        match self {
-            Product::Reflectivity => &[
+        match self.moment() {
+            Moment::Reflectivity => &[
                 (4.0, [62, 92, 120, 0]),
                 (10.0, [62, 98, 130, 90]),
                 (18.0, [58, 126, 160, 190]),
@@ -67,7 +96,7 @@ impl Product {
                 (68.0, [226, 120, 226, 255]),
                 (75.0, [250, 236, 255, 255]),
             ],
-            Product::Velocity => &[
+            Moment::Velocity => &[
                 (-120.0, [206, 248, 255, 255]),
                 (-80.0, [84, 214, 240, 255]),
                 (-50.0, [38, 214, 140, 255]),
@@ -79,6 +108,17 @@ impl Product {
                 (50.0, [240, 68, 58, 255]),
                 (80.0, [255, 158, 92, 255]),
                 (120.0, [255, 238, 200, 255]),
+            ],
+            // Rain sits above 0.95. Debris, hail and birds fall below, so contrast is kept for them.
+            Moment::Correlation => &[
+                (0.3, [52, 56, 78, 200]),
+                (0.6, [58, 84, 158, 255]),
+                (0.75, [52, 158, 200, 255]),
+                (0.85, [84, 200, 130, 255]),
+                (0.92, [244, 212, 84, 255]),
+                (0.96, [232, 118, 56, 255]),
+                (0.99, [158, 36, 58, 255]),
+                (1.05, [104, 36, 84, 255]),
             ],
         }
     }
@@ -95,13 +135,23 @@ impl Product {
         std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
     }
 
-    /// One colour per 8-bit code. Code 0 is below threshold and 1 is range folded.
-    pub fn table(self, scale: f32, offset: f32) -> [[u8; 4]; 256] {
-        std::array::from_fn(|code| match code {
-            0 => [0; 4],
-            1 if self == Product::Velocity => [92, 66, 140, 130],
-            1 => [0; 4],
-            _ => self.color(self.display((code as f32 - offset) / scale)),
-        })
+    /// The display values at the ends of [`Self::table`].
+    pub fn table_range(self) -> (f32, f32) {
+        match self.moment() {
+            Moment::Reflectivity => (0.0, 80.0),
+            Moment::Velocity => (-127.5, 127.5),
+            Moment::Correlation => (0.2, 1.06),
+        }
+    }
+
+    /// Evenly spaced colours across [`Self::table_range`].
+    fn table(self) -> [[u8; 4]; 256] {
+        let (lo, hi) = self.table_range();
+        std::array::from_fn(|i| self.color(lo + (hi - lo) * i as f32 / 255.0))
+    }
+
+    /// The table every product of a moment shares.
+    pub fn table_of(moment: Moment) -> [[u8; 4]; 256] {
+        Self::ALL.into_iter().find(|p| p.moment() == moment).expect("every moment has a product").table()
     }
 }

@@ -1,4 +1,4 @@
-//! Active National Weather Service warnings that come with a polygon.
+//! Active National Weather Service tornado and severe thunderstorm warnings.
 
 use std::time::Duration;
 
@@ -14,27 +14,10 @@ const POLL: Duration = Duration::from_secs(20);
 pub enum Kind {
     Tornado,
     Severe,
-    Marine,
-    FlashFlood,
-    Snow,
-    Flood,
-    Statement,
 }
 
 impl Kind {
-    const EVENTS: [(&str, Kind); 11] = [
-        ("Tornado Warning", Kind::Tornado),
-        ("Extreme Wind Warning", Kind::Tornado),
-        ("Severe Thunderstorm Warning", Kind::Severe),
-        ("Special Marine Warning", Kind::Marine),
-        ("Flash Flood Warning", Kind::FlashFlood),
-        ("Snow Squall Warning", Kind::Snow),
-        ("Dust Storm Warning", Kind::Statement),
-        ("Flood Warning", Kind::Flood),
-        ("Flood Advisory", Kind::Flood),
-        ("Special Weather Statement", Kind::Statement),
-        ("Dust Advisory", Kind::Statement),
-    ];
+    const EVENTS: [(&str, Kind); 2] = [("Tornado Warning", Kind::Tornado), ("Severe Thunderstorm Warning", Kind::Severe)];
 
     fn of(event: &str) -> Option<Self> {
         Self::EVENTS.iter().find(|e| e.0 == event).map(|e| e.1)
@@ -45,11 +28,6 @@ impl Kind {
         match self {
             Kind::Tornado => [255, 69, 84],
             Kind::Severe => [255, 196, 66],
-            Kind::Marine => [255, 150, 74],
-            Kind::FlashFlood => [66, 211, 116],
-            Kind::Snow => [120, 190, 255],
-            Kind::Flood => [62, 158, 122],
-            Kind::Statement => [160, 172, 190],
         }
     }
 }
@@ -65,6 +43,8 @@ pub struct Warning {
     pub expires: Timestamp,
     /// Hazard details worth reading first, such as "60 mph wind".
     pub tags: Vec<String>,
+    /// The storm's motion in metres per second toward the east and north.
+    pub motion: Option<[f32; 2]>,
     pub body: String,
     pub rings: Vec<Vec<Point>>,
     pub min: Point,
@@ -143,13 +123,12 @@ struct Properties {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Parameters {
+    event_motion_description: Vec<String>,
     max_hail_size: Vec<String>,
     max_wind_gust: Vec<String>,
     tornado_detection: Vec<String>,
     tornado_damage_threat: Vec<String>,
     thunderstorm_damage_threat: Vec<String>,
-    flash_flood_detection: Vec<String>,
-    flash_flood_damage_threat: Vec<String>,
     #[serde(rename = "VTEC")]
     vtec: Vec<String>,
 }
@@ -194,12 +173,20 @@ fn warning(feature: Feature) -> Option<Warning> {
         office: p.sender_name.unwrap_or_default(),
         expires: p.ends.unwrap_or(p.expires),
         tags: tags(&p.parameters),
+        motion: p.parameters.event_motion_description.first().and_then(|m| motion(m)),
         event: p.event,
         body,
         rings,
         min,
         max,
     })
+}
+
+/// Reads `…storm...233DEG...32KT...36.69,-87.4`, which names the direction the storm comes from.
+fn motion(text: &str) -> Option<[f32; 2]> {
+    let part = |unit: &str| text.split("...").find_map(|p| p.strip_suffix(unit)?.parse::<f32>().ok());
+    let (from, speed) = (part("DEG")?.to_radians(), part("KT")? / 1.943_844);
+    Some([-speed * from.sin(), -speed * from.cos()])
 }
 
 /// The office, phenomenon, significance and number from a VTEC line, such as `KPAH.TO.W.0108`:
@@ -213,7 +200,7 @@ fn tags(p: &Parameters) -> Vec<String> {
     let first = |values: &[String]| values.first().map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty());
     let number = |text: &str| text.trim_start_matches(|c: char| !c.is_ascii_digit()).split_whitespace().next()?.parse::<f32>().ok().filter(|n| *n > 0.0);
     let mut out = Vec::new();
-    for threat in [&p.tornado_damage_threat, &p.thunderstorm_damage_threat, &p.flash_flood_damage_threat] {
+    for threat in [&p.tornado_damage_threat, &p.thunderstorm_damage_threat] {
         out.extend(first(threat).map(|t| format!("{} threat", capitalize(&t))));
     }
     if let Some(tornado) = first(&p.tornado_detection) {
@@ -221,7 +208,6 @@ fn tags(p: &Parameters) -> Vec<String> {
     }
     out.extend(first(&p.max_wind_gust).and_then(|w| number(&w)).map(|n| format!("{n:.0} mph wind")));
     out.extend(first(&p.max_hail_size).and_then(|h| number(&h)).map(|n| format!("{n}\u{2033} hail")));
-    out.extend(first(&p.flash_flood_detection).map(|f| format!("Flooding: {f}")));
     out
 }
 
@@ -246,7 +232,7 @@ mod tests {
       {"geometry":null,"properties":{"id":"z","areaDesc":"X","event":"Tornado Warning","expires":"2026-12-23T14:00:00-06:00"}},
       {"geometry":{"type":"Polygon","coordinates":[[[-88,37],[-87,37],[-87,38],[-88,37]]]},
        "properties":{"id":"a","areaDesc":"Ware, GA","event":"Severe Thunderstorm Warning","expires":"2026-12-23T15:30:00-05:00",
-        "parameters":{"maxWindGust":["60 MPH"],"maxHailSize":["0.00"],"tornadoDetection":["POSSIBLE"],"VTEC":["/O.NEW.KJAX.SV.W.0278.261223T1939Z-261223T2030Z/"]}}},
+        "parameters":{"maxWindGust":["60 MPH"],"maxHailSize":["0.00"],"tornadoDetection":["POSSIBLE"],"eventMotionDescription":["2026-12-23T20:27:00-00:00...storm...270DEG...35KT...36.69,-87.4"],"VTEC":["/O.NEW.KJAX.SV.W.0278.261223T1939Z-261223T2030Z/"]}}},
       {"geometry":{"type":"Polygon","coordinates":[[[-88,37],[-87,37],[-87,38],[-88,37]]]},
        "properties":{"id":"b","areaDesc":"Hopkins, KY","event":"Tornado Warning","expires":"2026-12-23T14:00:00-06:00","ends":"2026-12-23T14:05:00-06:00",
         "description":"TORPAH\n\nAt 141 PM CST, a storm\nwas located.\n\nHAZARD...Tornado."}}]}"#;
@@ -259,6 +245,8 @@ mod tests {
         assert_eq!(w[0].expires, "2026-12-23T20:05:00Z".parse().unwrap());
         assert_eq!(w[1].key, "KJAX.SV.W.0278");
         assert_eq!(w[1].tags, ["Tornado possible", "60 mph wind"], "a zero hail size is not a hazard");
+        let [east, north] = w[1].motion.unwrap();
+        assert!((east - 18.0).abs() < 0.1 && north.abs() < 0.1, "a storm from the west moves east: {east} {north}");
     }
 
     #[test]

@@ -13,6 +13,7 @@ struct View {
     b: vec4<f32>,
     c: vec4<f32>,
     d: vec4<f32>,
+    e: vec4<f32>,
 }
 var<immediate> view: View;
 
@@ -78,9 +79,14 @@ fn line_fs(in: Line) -> @location(0) vec4<f32> {
 // ---- radar
 // a: opacity, smooth. b: sin(lat), cos(lat), exp(mercator latitude), tilt in radians.
 // c: rows, gates, first gate and gate length in metres. d.x: metres per pixel. d.y: range ring.
+// d.z: codes per velocity fold, 0 to leave them wrapped. d.w: 1 for velocity.
+// e: colour steps per code, the step at code 0, then the storm motion in steps, east and north.
 
 @group(0) @binding(0) var codes: texture_2d<u32>;
 @group(0) @binding(1) var colors: texture_2d<f32>;
+@group(0) @binding(2) var folds: texture_2d<i32>;
+
+const RANGE_FOLDED = vec4<f32>(0.184, 0.132, 0.28, 0.51);
 
 @vertex
 fn radar_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -103,17 +109,22 @@ fn polar(px: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(asin(min(length(vec2<f32>(east, north)), 1.0)) * EARTH, fract(atan2(east, north) / TAU + 1.0));
 }
 
-fn code_at(row: i32, gate: i32) -> f32 {
+// A gate's raw code, then the code with its folds undone, which may lie outside 0..255.
+fn gate_at(row: i32, gate: i32) -> vec2<f32> {
     let rows = i32(view.c.x);
-    if gate < 0 || gate >= i32(view.c.y) { return 0.0; }
-    return f32(textureLoad(codes, vec2<i32>(gate, (row + rows) % rows), 0).r);
+    if gate < 0 || gate >= i32(view.c.y) { return vec2<f32>(0.0); }
+    let at = vec2<i32>(gate, (row + rows) % rows);
+    let code = f32(textureLoad(codes, at, 0).r);
+    if view.d.z == 0.0 { return vec2<f32>(code); }
+    return vec2<f32>(code, code + f32(textureLoad(folds, at, 0).r) * view.d.z);
 }
 
-fn color_of(code: f32) -> vec4<f32> {
-    let low = floor(code);
-    let a = textureLoad(colors, vec2<i32>(i32(low), 0), 0);
-    let b = textureLoad(colors, vec2<i32>(min(i32(low) + 1, 255), 0), 0);
-    let c = mix(a, b, code - low);
+// The colour of an unfolded code at a bearing in turns, premultiplied.
+fn color_of(code: f32, bearing: f32) -> vec4<f32> {
+    let storm = view.e.z * sin(bearing * TAU) + view.e.w * cos(bearing * TAU);
+    let step = clamp(code * view.e.x + view.e.y - storm, 0.0, 255.0);
+    let low = i32(floor(step));
+    let c = mix(textureLoad(colors, vec2<i32>(low, 0), 0), textureLoad(colors, vec2<i32>(min(low + 1, 255), 0), 0), fract(step));
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 
@@ -124,9 +135,13 @@ fn echo(px: vec2<f32>) -> vec4<f32> {
     let slant = BEAM_EARTH * sin(arc) / cos(view.b.w + arc);
     let gate = (slant - view.c.z) / view.c.w;
     let row = p.y * view.c.x - 0.5;
-    let nearest = code_at(i32(round(row)), i32(round(gate)));
+    let nearest = gate_at(i32(round(row)), i32(round(gate)));
     // Codes 0 and 1 are flags, below threshold and range folded, not values.
-    if view.a.y < 0.5 || nearest == 1.0 { return color_of(nearest); }
+    if nearest.x == 1.0 { return RANGE_FOLDED * view.d.w; }
+    if view.a.y < 0.5 {
+        if nearest.x == 0.0 { return vec4<f32>(0.0); }
+        return color_of(nearest.y, p.y);
+    }
 
     let r = floor(row);
     let g = floor(gate);
@@ -136,19 +151,19 @@ fn echo(px: vec2<f32>) -> vec4<f32> {
     var echoes = 0.0;
     for (var i = 0; i < 4; i++) {
         let at = vec2<i32>(i & 1, i >> 1);
-        let code = code_at(i32(r) + at.y, i32(g) + at.x);
+        let code = gate_at(i32(r) + at.y, i32(g) + at.x);
         let w = mix(1.0 - f.x, f.x, f32(at.x)) * mix(1.0 - f.y, f.y, f32(at.y));
-        if code < 2.0 { continue; }
+        if code.x < 2.0 { continue; }
         echoes += w;
         // Far-apart codes are a real edge, such as a velocity couplet: blending across one would
         // invent the values between.
-        if nearest < 2.0 || abs(code - nearest) < 40.0 {
-            sum += code * w;
+        if nearest.x < 2.0 || abs(code.y - nearest.y) < 40.0 {
+            sum += code.y * w;
             weight += w;
         }
     }
-    if weight < 0.001 { return color_of(nearest); }
-    return color_of(sum / weight) * smoothstep(0.3, 0.7, echoes);
+    if weight < 0.001 { return vec4<f32>(0.0); }
+    return color_of(sum / weight, p.y) * smoothstep(0.3, 0.7, echoes);
 }
 
 @fragment

@@ -24,7 +24,12 @@ rune bundle
 | Pinch, turn a mouse wheel, or hold ⌘ and scroll | Zoom |
 | Click a dot, or press ⌘K | Change radar |
 | Click a warning | Read it |
-| 1, 2 | Reflectivity, velocity |
+| 1, 2, 3, 4 | Reflectivity, velocity, storm-relative velocity, correlation coefficient |
+| Space | Play or pause the past hour |
+| ←, → | Step back or forward one scan |
+| ↑, ↓ | Go to a higher or lower tilt |
+| D | Dealias velocity, or show it as measured |
+| L | Go to your location |
 | S | Smooth, or show raw bins |
 | W | Show the warnings list |
 | 0, +, − | Recentre, zoom in, zoom out |
@@ -32,15 +37,21 @@ rune bundle
 ## How it works
 
 - `feed.rs` follows one site's Level II chunks in NOAA's public bucket. New radials land in the
-  sweep a few seconds after the radar scans them.
-- `sweep.rs` assembles the lowest tilt's reflectivity and velocity into one byte per gate.
+  sweep a few seconds after the radar scans them. A second thread fetches the past hour at the tilt
+  in view.
+- `sweep.rs` assembles each pass at each tilt into one byte per gate.
+- `dealias.rs` unfolds velocities that wrapped at the radar's limit.
 - `gpu.rs` and `map.wgsl` upload that grid once. The shader finds each pixel's range and azimuth, so
   panning, zooming and smoothing never touch the data again.
-- `alerts.rs` polls `api.weather.gov` every 20 seconds for warnings that have a polygon.
+- `alerts.rs` polls `api.weather.gov` every 20 seconds for tornado and severe
+  thunderstorm warnings.
+- `location.rs` asks macOS where you are, only when you choose to go there.
 - `ui.rs` lays out the controls and city names.
 
-Velocity is shown as the radar measures it, without dealiasing: winds past the radar's limit wrap
-to the opposite colour.
+Storm-relative velocity takes off the motion given in the selected or nearest warning. Without one it
+uses the wind the radar measures between 1 and 6 km up, and says so.
+
+Finding your location needs the bundled app: macOS doesn't offer it to one run with `cargo run`.
 
 `tools/build_basemap.py` rebuilds the map in `assets/` from US Census and Natural Earth data, both in
 the public domain.
