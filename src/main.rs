@@ -1,6 +1,6 @@
 //! Doppler: live NEXRAD radar and National Weather Service warnings.
 //!
-//! Two threads follow the radar and warning feeds and hand results to [`State`]; `ui` lays out the
+//! Threads follow the radar, national and warning feeds and hand results to [`State`]; `ui` lays out the
 //! interface over the map, which `gpu` draws from the same state.
 
 mod alerts;
@@ -9,6 +9,7 @@ mod feed;
 mod geo;
 mod gpu;
 mod location;
+mod mosaic;
 mod net;
 mod palette;
 mod sweep;
@@ -16,6 +17,7 @@ mod ui;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use rune::{App, AppHandle, AppSpec, ColorScheme, Drag, Key, KeyEvent, MagnifyEvent, Phase, PointerEvent, TextEdit, Titlebar, Tx, WheelEvent};
@@ -23,8 +25,9 @@ use rune::{App, AppHandle, AppSpec, ColorScheme, Drag, Key, KeyEvent, MagnifyEve
 use alerts::Warning;
 use geo::{Camera, Flight, Point, SITES, Site};
 use location::Locator;
+use mosaic::Mosaic;
 use palette::{Moment, Product};
-use sweep::{Scan, ScanId, Sweep, same_tilt};
+use sweep::{Scan, Sweep, same_tilt};
 
 const FADE_SECONDS: f64 = 0.35;
 /// A sweep older than this is no longer live: volumes finish within about 10 minutes.
@@ -42,7 +45,7 @@ pub enum Link {
     Offline,
 }
 
-/// The past hour's scans at the tilt in view.
+/// The past hour of a loop.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum History {
     Loading,
@@ -89,9 +92,20 @@ pub struct State {
     scans: Vec<Scan>,
     pub tilts: Vec<f32>,
     pub tilt: f32,
-    pub history: History,
-    /// The past scan on show; `None` follows the newest.
-    at: Option<ScanId>,
+    site_history: History,
+
+    /// The view shows the whole country rather than one radar.
+    pub national: bool,
+    /// What the national feed was last told.
+    national_wanted: bool,
+    national_mix: f32,
+    /// Oldest first.
+    mosaics: Vec<Mosaic>,
+    national_link: Link,
+    national_history: History,
+
+    /// The past time on show, in Unix milliseconds; `None` follows the newest.
+    at: Option<i64>,
     /// When a playing loop moves on.
     next_frame: Option<f64>,
     /// When this site's first echoes landed, for their fade in.
@@ -109,6 +123,7 @@ pub struct State {
     notice: Option<(&'static str, f64)>,
 
     feed: Option<feed::Feed>,
+    national_feed: Option<Sender<bool>>,
     locator: Option<Locator>,
 }
 
@@ -139,7 +154,13 @@ impl State {
             scans: Vec::new(),
             tilts: Vec::new(),
             tilt: LOWEST_TILT,
-            history: History::Loading,
+            site_history: History::Loading,
+            national: false,
+            national_wanted: false,
+            national_mix: 0.0,
+            mosaics: Vec::new(),
+            national_link: Link::Connecting,
+            national_history: History::Loading,
             at: None,
             next_frame: None,
             shown_at: None,
@@ -152,6 +173,7 @@ impl State {
             locating: false,
             notice: None,
             feed: None,
+            national_feed: None,
             locator: None,
         }
     }
@@ -162,7 +184,7 @@ impl State {
 
     // ---- time and tilt
 
-    /// The scans a loop plays, oldest first.
+    /// The radar's scans a loop plays, oldest first.
     pub fn frames(&self) -> impl DoubleEndedIterator<Item = &Scan> {
         let moment = self.product.moment() as usize;
         self.scans.iter().filter(move |s| same_tilt(s.tilt, self.tilt) && s.sweeps[moment].is_some())
@@ -170,7 +192,26 @@ impl State {
 
     /// The scan on show.
     pub fn scan(&self) -> Option<&Scan> {
-        self.at.and_then(|at| self.frames().find(|s| s.id >= at)).or_else(|| self.frames().next_back())
+        self.at.and_then(|at| self.frames().find(|s| s.start_ms >= at)).or_else(|| self.frames().next_back())
+    }
+
+    /// The national picture on show.
+    pub fn mosaic(&self) -> Option<&Mosaic> {
+        self.at.and_then(|at| self.mosaics.iter().find(|m| m.ms >= at)).or(self.mosaics.last())
+    }
+
+    /// When each frame of the loop began, oldest first, in Unix milliseconds.
+    pub fn times(&self) -> Vec<i64> {
+        if self.national { self.mosaics.iter().map(|m| m.ms).collect() } else { self.frames().map(|s| s.start_ms).collect() }
+    }
+
+    pub fn shown_ms(&self) -> Option<i64> {
+        if self.national { self.mosaic().map(|m| m.ms) } else { self.scan().map(|s| s.start_ms) }
+    }
+
+    /// How much of the loop on show has loaded.
+    pub fn history(&self) -> History {
+        if self.national { self.national_history } else { self.site_history }
     }
 
     /// The newest scan is on show, and will keep being.
@@ -187,49 +228,129 @@ impl State {
         tx.request_poll();
     }
 
-    /// Shows the loop's `index`th scan. The last one goes back to following the newest.
+    /// Shows the loop's `index`th frame. The last one goes back to following the newest.
     pub fn show_frame(&mut self, index: usize) {
-        let at = self.frames().nth(index).map(|s| s.id);
-        self.at = at.filter(|_| index + 1 < self.frames().count());
+        let times = self.times();
+        self.at = times.get(index).copied().filter(|_| index + 1 < times.len());
     }
 
     pub fn frame_index(&self) -> usize {
-        let shown = self.scan().map(|s| s.id);
-        self.frames().position(|s| Some(s.id) == shown).unwrap_or(0)
+        let shown = self.shown_ms();
+        self.times().iter().position(|&t| Some(t) == shown).unwrap_or(0)
     }
 
-    /// Pauses on the scan nearest a point along the timeline, from 0 an hour back to 1 now.
+    /// Pauses on the frame nearest a point along the timeline, from 0 an hour back to 1 now.
     pub fn scrub(&mut self, along: f32) {
         self.next_frame = None;
-        let away = |s: &Scan| (self.along(s) - along).abs();
-        let nearest = self.frames().enumerate().min_by(|a, b| away(a.1).total_cmp(&away(b.1))).map(|(i, _)| i);
+        let away = |ms: i64| (self.along(ms) - along).abs();
+        let nearest = self.times().into_iter().enumerate().min_by(|a, b| away(a.1).total_cmp(&away(b.1))).map(|(i, _)| i);
         self.show_frame(nearest.unwrap_or(0));
     }
 
-    /// Where a scan sits on the timeline.
-    pub fn along(&self, scan: &Scan) -> f32 {
-        let newest = self.frames().next_back().map_or(0, |s| s.start_ms);
-        1.0 - (newest - scan.start_ms) as f32 / (feed::HISTORY_SECONDS * 1000) as f32
+    /// Where a time sits on the timeline.
+    pub fn along(&self, ms: i64) -> f32 {
+        let newest = self.times().last().copied().unwrap_or(ms);
+        1.0 - (newest - ms) as f32 / (feed::HISTORY_SECONDS * 1000) as f32
     }
 
     pub fn show_newest(&mut self) {
         (self.at, self.next_frame) = (None, None);
     }
 
-    /// Pauses, then moves by whole scans.
+    /// Pauses, then moves by whole frames.
     pub fn step(&mut self, by: i32) {
         self.next_frame = None;
-        let last = self.frames().count().saturating_sub(1);
+        let last = self.times().len().saturating_sub(1);
         self.show_frame(self.frame_index().saturating_add_signed(by as isize).min(last));
     }
 
     fn advance(&mut self) {
-        let (index, count) = (self.frame_index(), self.frames().count());
+        let (index, count) = (self.frame_index(), self.times().len());
         let next = if index + 1 >= count { 0 } else { index + 1 };
         self.show_frame(next);
         let rest = if next + 1 >= count { LOOP_REST_SECONDS } else { LOOP_FRAME_SECONDS };
         self.next_frame = Some(self.now + rest);
     }
+
+    // ---- the whole country
+
+    /// What the map and controls show: the national picture has only reflectivity.
+    pub fn shown_product(&self) -> Product {
+        if self.national { Product::Reflectivity } else { self.product }
+    }
+
+    /// Shows a product. One the national picture lacks goes to a radar that has it: the current
+    /// one, or the nearest if that's out of view.
+    pub fn choose(&mut self, product: Product) {
+        self.product = product;
+        if self.national && product != Product::Reflectivity {
+            let [x, y] = self.camera.project(self.site.at, self.size);
+            let in_view = (0.0..self.size[0]).contains(&x) && (0.0..self.size[1]).contains(&y);
+            self.open_site(if in_view { self.site } else { geo::nearest_site(self.camera.center) });
+        }
+    }
+
+    /// Goes to the whole country, or back to the radar.
+    pub fn toggle_national(&mut self) {
+        self.picker = None;
+        let to = if self.national { self.home() } else { geo::country(self.size) };
+        self.fly(to);
+    }
+
+    /// Far enough out that one radar no longer fills the view, the national picture takes over.
+    /// Coming back in, the radar nearest to where the user is heading does.
+    fn update_view(&mut self) {
+        // Nothing is laid out yet.
+        if self.size[0] == 0.0 {
+            return;
+        }
+        const OUT_M: f64 = 430_000.0;
+        const IN_M: f64 = 370_000.0;
+        const SEES_WELL_M: f64 = 200_000.0;
+        let across = |c: Camera| self.size[0].min(self.size[1]) as f64 / 2.0 / c.scale() / c.center.per_metre();
+        let wide = |c: Camera| mosaic::covers(c.center) && across(c) > if self.national { IN_M } else { OUT_M };
+        let national = wide(self.camera);
+        let wanted = self.flight.map_or(national, |f| wide(f.to));
+        if self.national && !national {
+            let pointed = self.pointer.map(|at| self.camera.unproject(at, self.size));
+            let focus = self.flight.map(|f| f.to.center).or(pointed).unwrap_or(self.camera.center);
+            if geo::distance_bearing(self.site.at, focus).0 > SEES_WELL_M {
+                self.follow(geo::nearest_site(focus));
+            }
+        }
+        self.national = national;
+        if wanted != self.national_wanted {
+            self.national_wanted = wanted;
+            if let Some(feed) = &self.national_feed {
+                feed.send(wanted).ok();
+            }
+        }
+    }
+
+    /// How far the national picture has faded in. It stays until a radar's first sweep lands.
+    fn national_target(&self) -> f32 {
+        let waiting = self.link == Link::Connecting && self.sweep().is_none();
+        ((self.national || waiting) && !self.mosaics.is_empty()) as u32 as f32
+    }
+
+    pub fn national_opacity(&self) -> f32 {
+        if rune::is_headless() { self.national_target() } else { self.national_mix }
+    }
+
+    fn hear_national(&mut self, update: mosaic::Update) {
+        match update {
+            mosaic::Update::Pictures(mosaics, complete) => {
+                if !mosaics.is_empty() {
+                    self.national_link = Link::Live;
+                }
+                self.national_history = if complete { History::Complete } else { History::Loading };
+                self.mosaics = mosaics;
+            }
+            mosaic::Update::Offline => (self.national_link, self.national_history) = (Link::Offline, History::Failed),
+        }
+    }
+
+    // ---- tilt
 
     pub fn tilt_index(&self) -> Option<usize> {
         self.tilts.iter().position(|&t| same_tilt(t, self.tilt))
@@ -250,7 +371,7 @@ impl State {
     }
 
     fn ask(&mut self) {
-        self.history = History::Loading;
+        self.site_history = History::Loading;
         if let Some(feed) = &self.feed {
             feed.ask(feed::Ask { site: self.site, tilt: self.tilt });
         }
@@ -345,14 +466,22 @@ impl State {
         t * (2.0 - t)
     }
 
-    /// Seconds since the radar scanned the newest radial at this tilt.
+    /// The feed behind what's on show.
+    pub fn shown_link(&self) -> Link {
+        if self.national { self.national_link } else { self.link }
+    }
+
+    /// Seconds since the newest national picture, or the newest radial at this tilt.
     pub fn age(&self) -> Option<i64> {
-        let newest = self.frames().next_back()?.sweeps[self.product.moment() as usize].as_ref()?.newest_ms;
+        let newest = match self.national {
+            true => self.mosaics.last()?.ms,
+            false => self.frames().next_back()?.sweeps[self.product.moment() as usize].as_ref()?.newest_ms,
+        };
         Some(((jiff::Timestamp::now().as_millisecond() - newest) / 1000).max(0))
     }
 
     pub fn is_live(&self) -> bool {
-        self.link == Link::Live && self.age().is_some_and(|age| age < STALE_SECONDS)
+        self.shown_link() == Link::Live && self.age().is_some_and(|age| age < STALE_SECONDS)
     }
 
     pub fn selected_warning(&self) -> Option<&Warning> {
@@ -402,7 +531,10 @@ impl State {
         self.shown_at = None;
         self.link = Link::Connecting;
         self.ask();
-        save_site(site);
+        // Tests have no feed, and must leave the user's radar alone.
+        if self.feed.is_some() {
+            save_site(site);
+        }
     }
 
     pub fn open_site(&mut self, site: &'static Site) {
@@ -497,6 +629,7 @@ impl State {
     /// Two fingers on a trackpad pan, as in Maps. A mouse wheel, or a scroll with ⌘ held, zooms.
     pub fn on_wheel(&mut self, e: WheelEvent, tx: &mut Tx) -> bool {
         tx.instant();
+        tx.request_poll();
         (self.flight, self.drift) = (None, None);
         let at = [e.x, e.y];
         if e.precise && !e.mods.cmd {
@@ -513,6 +646,7 @@ impl State {
 
     pub fn on_magnify(&mut self, e: MagnifyEvent, tx: &mut Tx) -> bool {
         tx.instant();
+        tx.request_poll();
         (self.flight, self.drift, self.zooming) = (None, None, None);
         self.camera.zoom_about((1.0 + e.delta as f64).max(0.2).log2(), [e.x, e.y], self.size);
         true
@@ -528,7 +662,7 @@ impl State {
         let first = self.size[0] == 0.0;
         self.size = [w, h];
         if first {
-            self.camera = self.home();
+            self.camera = if self.national { geo::country(self.size) } else { self.home() };
         }
     }
 
@@ -559,6 +693,11 @@ impl State {
             self.drift = (v[0].hypot(v[1]) > 8.0).then_some(v);
             moving = true;
         }
+        let was_national = self.national;
+        self.update_view();
+        let (target, step) = (self.national_target(), (dt / FADE_SECONDS) as f32);
+        let mixing = self.national_mix != target;
+        self.national_mix += (target - self.national_mix).clamp(-step, step);
         let turned = self.next_frame.is_some_and(|at| now >= at);
         if turned {
             self.advance();
@@ -569,12 +708,12 @@ impl State {
         if moving {
             tx.instant();
         }
-        if moving || fading {
+        if moving || fading || mixing {
             tx.wake_after(Duration::ZERO);
         } else {
             tx.wake_at(self.next_frame.unwrap_or(f64::INFINITY).min(now.floor() + 1.0));
         }
-        moving || fading || ticked || turned
+        moving || fading || mixing || ticked || turned || was_national != self.national
     }
 
     fn on_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -588,13 +727,14 @@ impl State {
         let middle = [self.size[0] / 2.0, self.size[1] / 2.0];
         match &e.key {
             Key::Text(t) => match t.as_str() {
-                "1" => self.product = Product::Reflectivity,
-                "2" => self.product = Product::Velocity,
-                "3" => self.product = Product::StormRelative,
-                "4" => self.product = Product::Correlation,
+                "1" => self.choose(Product::Reflectivity),
+                "2" => self.choose(Product::Velocity),
+                "3" => self.choose(Product::StormRelative),
+                "4" => self.choose(Product::Correlation),
                 " " => self.toggle_play(tx),
                 "d" => self.unfold = !self.unfold,
                 "l" => self.locate(),
+                "n" => self.toggle_national(),
                 "s" => self.smooth = !self.smooth,
                 "w" => self.list_open = !self.list_open,
                 "0" => {
@@ -607,8 +747,8 @@ impl State {
             },
             Key::Left => self.step(-1),
             Key::Right => self.step(1),
-            Key::Up => self.step_tilt(1),
-            Key::Down => self.step_tilt(-1),
+            Key::Up if !self.national => self.step_tilt(1),
+            Key::Down if !self.national => self.step_tilt(-1),
             Key::Escape if self.picker.is_some() => self.picker = None,
             Key::Escape if self.selected.is_some() => self.selected = None,
             Key::Escape if self.list_open => self.list_open = false,
@@ -665,9 +805,9 @@ impl State {
                     self.set_tilt(nearest);
                 }
             }
-            feed::Update::HistoryDone(tilt) if same_tilt(tilt, self.tilt) => self.history = History::Complete,
+            feed::Update::HistoryDone(tilt) if same_tilt(tilt, self.tilt) => self.site_history = History::Complete,
             feed::Update::HistoryDone(_) => {}
-            feed::Update::HistoryFailed => self.history = History::Failed,
+            feed::Update::HistoryFailed => self.site_history = History::Failed,
             feed::Update::Offline => self.link = Link::Offline,
         }
     }
@@ -704,10 +844,14 @@ fn start_feeds(app: AppHandle<State>) {
     let feed = feed::start(move |site, update| radar.update(move |s, _| s.hear_radar(site, update)));
     let warnings = app.clone();
     alerts::start(move |list| warnings.update(move |s, _| s.hear_warnings(list)));
+    let national = app.clone();
+    let national_feed = mosaic::start(move |update| national.update(move |s, _| s.hear_national(update)));
     let located = app.clone();
     app.update(move |s, _| {
         s.locator = Some(Locator::new(move |found| located.update(move |s, _| s.hear_location(found))));
         s.feed = Some(feed);
+        national_feed.send(s.national_wanted).ok();
+        s.national_feed = Some(national_feed);
         s.ask();
     });
 }
@@ -726,7 +870,9 @@ fn main() {
         .standard_menus()
         .compositor(gpu::Map::default())
         .settle_ready(Duration::from_secs(20), |s: &State| {
-            s.warnings_link == Link::Live && s.scan().is_some_and(|s| s.sweeps.iter().all(|s| s.as_ref().is_some_and(|s| s.complete())))
+            s.warnings_link == Link::Live
+                && (!s.national || !s.mosaics.is_empty())
+                && s.scan().is_some_and(|s| s.sweeps.iter().all(|s| s.as_ref().is_some_and(|s| s.complete())))
         });
     start_feeds(app.handle());
     app.run();
@@ -777,5 +923,32 @@ mod tests {
         assert_eq!(shown(&s), 100);
         s.step(9);
         assert!(s.at_newest() && shown(&s) == 155);
+    }
+
+    #[test]
+    fn zooming_in_from_the_country_picks_the_radar_being_pointed_at() {
+        let mut s = State::new();
+        s.site = geo::site("KTLX").unwrap();
+        s.size = [1280.0, 820.0];
+        s.camera = geo::country(s.size);
+        s.update_view();
+        assert!(s.national);
+
+        // Pointing away from the centre: the pointer says where the user is heading.
+        let miami = geo::site("KAMX").unwrap();
+        s.camera = Camera::around(Point::from_lat_lon(27.5, -82.0), 300_000.0, s.size);
+        s.pointer = Some(s.camera.project(miami.at, s.size));
+        s.update_view();
+        assert!(!s.national);
+        assert_eq!(s.site.id, "KAMX");
+    }
+
+    #[test]
+    fn the_national_picture_is_only_for_where_it_reaches() {
+        let mut s = State::new();
+        s.size = [1280.0, 820.0];
+        s.camera = Camera::around(Point::from_lat_lon(61.2, -150.0), 900_000.0, s.size);
+        s.update_view();
+        assert!(!s.national, "Alaska has no national picture");
     }
 }

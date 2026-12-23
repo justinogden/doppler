@@ -280,7 +280,7 @@ impl Bucket<'_> {
 }
 
 /// Runs `f` over `items` on a thread each, keeping their order.
-fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> Vec<Result<R>> {
+pub fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> Vec<Result<R>> {
     std::thread::scope(|scope| {
         let threads: Vec<_> = items.iter().map(|item| scope.spawn(|| f(item))).collect();
         threads.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("a download thread panicked".into()))).collect()
@@ -288,7 +288,7 @@ fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -
 }
 
 /// The text of each `<name>` element in an S3 listing, whose keys never need unescaping here.
-fn tags<'a>(xml: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
+pub fn tags<'a>(xml: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
     let (open, close) = (format!("<{name}>"), format!("</{name}>"));
     let mut rest = xml;
     std::iter::from_fn(move || {

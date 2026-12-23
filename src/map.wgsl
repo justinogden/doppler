@@ -88,9 +88,13 @@ fn line_fs(in: Line) -> @location(0) vec4<f32> {
 
 const RANGE_FOLDED = vec4<f32>(0.184, 0.132, 0.28, 0.51);
 
+fn radar_corner(i: u32) -> vec4<f32> {
+    return clip(view.slot.xy + view.slot.zw * vec2<f32>(f32(i & 1u), f32(i >> 1u)));
+}
+
 @vertex
 fn radar_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    return clip(view.slot.xy + view.slot.zw * vec2<f32>(f32(i & 1u), f32(i >> 1u)));
+    return radar_corner(i);
 }
 
 // Distance along the ground in metres and bearing in turns, exact on the sphere and written with
@@ -128,19 +132,14 @@ fn color_of(code: f32, bearing: f32) -> vec4<f32> {
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 
-// The echo at a pixel, premultiplied.
-fn echo(px: vec2<f32>) -> vec4<f32> {
-    let p = polar(px);
-    let arc = p.x / BEAM_EARTH;
-    let slant = BEAM_EARTH * sin(arc) / cos(view.b.w + arc);
-    let gate = (slant - view.c.z) / view.c.w;
-    let row = p.y * view.c.x - 0.5;
+// The colour at a place in the grid, counted from the first bin's centre, premultiplied.
+fn blend(row: f32, gate: f32, bearing: f32) -> vec4<f32> {
     let nearest = gate_at(i32(round(row)), i32(round(gate)));
     // Codes 0 and 1 are flags, below threshold and range folded, not values.
     if nearest.x == 1.0 { return RANGE_FOLDED * view.d.w; }
     if view.a.y < 0.5 {
         if nearest.x == 0.0 { return vec4<f32>(0.0); }
-        return color_of(nearest.y, p.y);
+        return color_of(nearest.y, bearing);
     }
 
     let r = floor(row);
@@ -163,7 +162,14 @@ fn echo(px: vec2<f32>) -> vec4<f32> {
         }
     }
     if weight < 0.001 { return vec4<f32>(0.0); }
-    return color_of(sum / weight, p.y) * smoothstep(0.3, 0.7, echoes);
+    return color_of(sum / weight, bearing) * smoothstep(0.3, 0.7, echoes);
+}
+
+fn echo(px: vec2<f32>) -> vec4<f32> {
+    let p = polar(px);
+    let arc = p.x / BEAM_EARTH;
+    let slant = BEAM_EARTH * sin(arc) / cos(view.b.w + arc);
+    return blend(p.y * view.c.x - 0.5, (slant - view.c.z) / view.c.w, p.y);
 }
 
 @fragment
@@ -181,6 +187,40 @@ fn radar_fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     c *= view.a.x;
     let ring = 0.13 * clamp(1.0 - abs(range - view.d.y) / per_px, 0.0, 1.0);
     c = c * (1.0 - ring) + vec4<f32>(ring);
+    if c.a < 0.002 { discard; }
+    return output(vec4<f32>(c.rgb / c.a, c.a));
+}
+
+// ---- the national picture: the radar pass with a latitude-longitude grid
+// a, c.xy, d.zw, e: as for a radar. b: the vertices' origin, then the grid's north-west corner, as
+// longitude and latitude in degrees. c.z: a cell in degrees. d.x: cells per pixel.
+
+fn national(px: vec2<f32>) -> vec4<f32> {
+    let m = view.center + (px - view.slot.xy - view.slot.zw * 0.5) / view.scale;
+    let y = asinh(tan(radians(view.b.y))) - m.y * TAU;
+    let lon = view.b.x + m.x * 360.0;
+    let lat = degrees(atan(sinh(y)));
+    let row = (view.b.w - lat) / view.c.z - 0.5;
+    let col = (lon - view.b.z) / view.c.z - 0.5;
+    if row < 0.0 || col < 0.0 || row > view.c.x - 1.0 || col > view.c.y - 1.0 { return vec4<f32>(0.0); }
+    return blend(row, col, 0.0);
+}
+
+@vertex
+fn national_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return radar_corner(i);
+}
+
+@fragment
+fn national_fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    var c: vec4<f32>;
+    if view.d.x > 0.7 {
+        c = (national(at.xy + vec2<f32>(-0.375, -0.125)) + national(at.xy + vec2<f32>(0.125, -0.375))
+            + national(at.xy + vec2<f32>(0.375, 0.125)) + national(at.xy + vec2<f32>(-0.125, 0.375))) * 0.25;
+    } else {
+        c = national(at.xy);
+    }
+    c *= view.a.x;
     if c.a < 0.002 { discard; }
     return output(vec4<f32>(c.rgb / c.a, c.a));
 }

@@ -18,6 +18,7 @@ use rune_gpu::{
 use crate::State;
 use crate::alerts::Warning;
 use crate::geo::{Camera, ORIGIN, Point, RANGE_M, SITES};
+use crate::mosaic::{self, Grid, Mosaic};
 use crate::palette::{Moment, Product};
 use crate::sweep::Sweep;
 
@@ -26,6 +27,8 @@ pub const MAP: u32 = 1;
 
 static BASEMAP: &[u8] = include_bytes!("../assets/basemap.bin");
 const SEGMENT: u64 = 16;
+/// Pixels per point on the displays the national picture's detail is chosen for.
+const DENSITY: f64 = 2.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -83,10 +86,16 @@ struct Pipelines {
     fill: RenderPipeline,
     line: RenderPipeline,
     radar: RenderPipeline,
+    national: RenderPipeline,
 }
 
 struct SweepTexture {
     sweep: Arc<Sweep>,
+    group: BindGroup,
+}
+
+struct GridTexture {
+    grid: Arc<Grid>,
     group: BindGroup,
 }
 
@@ -110,6 +119,7 @@ struct Engine {
     sites: Buffer,
     /// Sweeps already uploaded, so a loop uploads each of its frames once.
     sweeps: Vec<SweepTexture>,
+    grids: Vec<GridTexture>,
     shapes: Option<Shapes>,
 }
 
@@ -148,23 +158,31 @@ impl Engine {
             cells: bytemuck::pod_collect_to_vec(cells),
             sites: buffer(device, cast_slice(&sites), BufferUsages::VERTEX),
             sweeps: Vec::new(),
+            grids: Vec::new(),
             shapes: None,
         }
     }
 
-    fn prepare(&mut self, device: &Device, queue: &Queue, sweep: Option<&Arc<Sweep>>, warnings: &Arc<Vec<Warning>>) {
+    fn prepare(&mut self, device: &Device, queue: &Queue, sweep: Option<&Arc<Sweep>>, grid: Option<&Arc<Grid>>, warnings: &Arc<Vec<Warning>>) {
         // One nothing else holds has been replaced, or has left the loop.
         self.sweeps.retain(|s| Arc::strong_count(&s.sweep) > 1);
         if let Some(sweep) = sweep.filter(|sweep| self.sweeps.iter().all(|s| !Arc::ptr_eq(&s.sweep, sweep))) {
-            self.sweeps.push(self.upload(device, queue, sweep));
+            let f = sweep.format;
+            let group = self.upload(device, queue, sweep.moment, [f.rows, f.gates], &sweep.codes, &sweep.folds);
+            self.sweeps.push(SweepTexture { sweep: sweep.clone(), group });
+        }
+        self.grids.retain(|g| Arc::strong_count(&g.grid) > 1);
+        if let Some(grid) = grid.filter(|grid| self.grids.iter().all(|g| !Arc::ptr_eq(&g.grid, grid))) {
+            let group = self.upload(device, queue, Moment::Reflectivity, [grid.rows, grid.cols], &grid.codes, &[]);
+            self.grids.push(GridTexture { grid: grid.clone(), group });
         }
         if self.shapes.as_ref().is_none_or(|s| !Arc::ptr_eq(&s.of, warnings)) {
             self.shapes = Some(Shapes::new(device, warnings));
         }
     }
 
-    fn upload(&self, device: &Device, queue: &Queue, sweep: &Arc<Sweep>) -> SweepTexture {
-        let f = sweep.format;
+    /// Bins and what the shader needs to colour them.
+    fn upload(&self, device: &Device, queue: &Queue, moment: Moment, [rows, gates]: [usize; 2], codes: &[u8], folds: &[i8]) -> BindGroup {
         let texture = |label, format, width: usize, height: usize, bytes: &[u8]| -> TextureView {
             let size = Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 };
             let descriptor = TextureDescriptor {
@@ -182,13 +200,13 @@ impl Engine {
             queue.write_texture(texture.as_image_copy(), bytes, layout, size);
             texture.create_view(&Default::default())
         };
-        let codes = texture("codes", TextureFormat::R8Uint, f.gates, f.rows, &sweep.codes);
-        let colors = texture("colors", TextureFormat::Rgba8Unorm, 256, 1, cast_slice(&Product::table_of(sweep.moment)));
-        let folds = match sweep.folds.as_slice() {
+        let codes = texture("codes", TextureFormat::R8Uint, gates, rows, codes);
+        let colors = texture("colors", TextureFormat::Rgba8Unorm, 256, 1, cast_slice(&Product::table_of(moment)));
+        let folds = match folds {
             [] => texture("folds", TextureFormat::R8Sint, 1, 1, &[0]),
-            folds => texture("folds", TextureFormat::R8Sint, f.gates, f.rows, cast_slice(folds)),
+            folds => texture("folds", TextureFormat::R8Sint, gates, rows, cast_slice(folds)),
         };
-        let group = device.create_bind_group(&BindGroupDescriptor {
+        device.create_bind_group(&BindGroupDescriptor {
             label: Some("radar"),
             layout: &self.radar_layout,
             entries: &[
@@ -196,8 +214,7 @@ impl Engine {
                 BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&colors) },
                 BindGroupEntry { binding: 2, resource: BindingResource::TextureView(&folds) },
             ],
-        });
-        SweepTexture { sweep: sweep.clone(), group }
+        })
     }
 
     fn pipelines(&mut self, device: &Device, format: TextureFormat) {
@@ -236,6 +253,7 @@ impl Engine {
             fill: build("fill", &[], PrimitiveTopology::TriangleList, &[Some(points)]),
             line: build("line", &[], PrimitiveTopology::TriangleStrip, &[Some(segments)]),
             radar: build("radar", &[Some(&self.radar_layout)], PrimitiveTopology::TriangleStrip, &[]),
+            national: build("national", &[Some(&self.radar_layout)], PrimitiveTopology::TriangleStrip, &[]),
         };
         self.pipelines.insert(format, pipelines);
     }
@@ -251,7 +269,10 @@ impl Engine {
         pass.set_index_buffer(self.land_indices.slice(..), IndexFormat::Uint32);
         pass.draw_indexed(0..self.land_count, 0, 0..1);
 
-        if let Some(texture) = scene.sweep.and_then(|sweep| self.sweeps.iter().find(|s| Arc::ptr_eq(&s.sweep, sweep))) {
+        if let Some(texture) = scene.grid.and_then(|grid| self.grids.iter().find(|g| Arc::ptr_eq(&g.grid, grid))) {
+            self.national(pass, texture, pipelines, scene, base);
+        }
+        if let Some(texture) = scene.sweep.filter(|_| scene.opacity > 0.0).and_then(|sweep| self.sweeps.iter().find(|s| Arc::ptr_eq(&s.sweep, sweep))) {
             self.radar(pass, texture, pipelines, scene, base);
         }
 
@@ -301,14 +322,35 @@ impl Engine {
         if let Some(i) = hovered {
             dots(9.0, [1.0, 1.0, 1.0, 1.0], i..i + 1);
         }
-        dots(12.0, [0.03, 0.04, 0.06, 0.85], current..current + 1);
-        dots(8.0, [1.0, 1.0, 1.0, 1.0], current..current + 1);
+        if !scene.national {
+            dots(12.0, [0.03, 0.04, 0.06, 0.85], current..current + 1);
+            dots(8.0, [1.0, 1.0, 1.0, 1.0], current..current + 1);
+        }
         if let Some([x, y]) = scene.here.map(Point::local) {
             let anchor = SITES[0].at.local();
             pen.dot(pass, [x, y], anchor, 19.0, [0.25, 0.56, 1.0, 0.25]);
             pen.dot(pass, [x, y], anchor, 13.0, [1.0, 1.0, 1.0, 1.0]);
             pen.dot(pass, [x, y], anchor, 9.0, [0.16, 0.5, 1.0, 1.0]);
         }
+    }
+
+    fn national(&self, pass: &mut RenderPass<'_>, texture: &GridTexture, pipelines: &Pipelines, scene: &Scene<'_>, base: View) {
+        let grid = &texture.grid;
+        let (lo, hi) = Product::Reflectivity.table_range();
+        let steps = 255.0 / (hi - lo);
+        let per_code = steps / mosaic::SCALE;
+        let view = View {
+            a: [scene.grid_opacity, scene.smooth as u32 as f32],
+            b: [ORIGIN.lon() as f32, ORIGIN.lat() as f32, mosaic::WEST as f32, mosaic::NORTH as f32],
+            c: [grid.rows as f32, grid.cols as f32, grid.cell_deg as f32, 0.0],
+            d: [(1.0 / pixels_per_cell(base.scale, grid)) as f32, 0.0, 0.0, 0.0],
+            e: [per_code, -mosaic::OFFSET * per_code - lo * steps, 0.0, 0.0],
+            ..base
+        };
+        pass.set_pipeline(&pipelines.national);
+        pass.set_bind_group(0, &texture.group, &[]);
+        pass.set_immediates(0, bytemuck::bytes_of(&view));
+        pass.draw(0..4, 0..1);
     }
 
     fn radar(&self, pass: &mut RenderPass<'_>, texture: &SweepTexture, pipelines: &Pipelines, scene: &Scene<'_>, base: View) {
@@ -334,6 +376,15 @@ impl Engine {
         pass.set_immediates(0, bytemuck::bytes_of(&view));
         pass.draw(0..4, 0..1);
     }
+}
+
+fn pixels_per_cell(scale: f32, grid: &Grid) -> f64 {
+    scale as f64 * grid.cell_deg / 360.0
+}
+
+/// The detail of a picture this scale can show.
+fn detail(mosaic: &Mosaic, scale: f32) -> &Arc<Grid> {
+    mosaic.full.as_ref().filter(|full| pixels_per_cell(scale, full) > 0.7).unwrap_or(&mosaic.half)
 }
 
 /// Sets up strokes for the line pipeline.
@@ -419,6 +470,9 @@ struct Scene<'a> {
     hovered_site: Option<&'static crate::geo::Site>,
     selected: Option<&'a str>,
     sweep: Option<&'a Arc<Sweep>>,
+    grid: Option<&'a Arc<Grid>>,
+    grid_opacity: f32,
+    national: bool,
     product: Product,
     unfold: bool,
     /// The storm motion taken off velocities, in metres per second east and north.
@@ -446,7 +500,14 @@ impl Compositor<State> for Map {
             self.engine = Some((key, Engine::new(f.device)));
         }
         let (_, engine) = self.engine.as_mut().expect("made above");
-        engine.prepare(f.device, f.queue, f.rt.state.sweep(), &f.rt.state.warnings);
+        let state = &f.rt.state;
+        let fade = state.national_opacity();
+        // A playing loop keeps to one level of detail, so its last frame doesn't jump out.
+        let grid = state.mosaic().filter(|_| fade > 0.0).map(|m| {
+            let scale = (state.camera.scale() * DENSITY) as f32;
+            if state.is_playing() { m.half.clone() } else { detail(m, scale).clone() }
+        });
+        engine.prepare(f.device, f.queue, state.sweep(), grid.as_ref(), &state.warnings);
         f.prepare_ui();
         let (device, clear, state) = (f.device, f.rt.clear_color(), &f.rt.state);
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
@@ -461,11 +522,14 @@ impl Compositor<State> for Map {
                 hovered_site: state.hovered_site,
                 selected: state.selected.as_deref(),
                 sweep: state.sweep(),
+                grid: grid.as_ref(),
+                grid_opacity: fade,
+                national: state.national,
                 product: state.product,
                 unfold: state.unfold,
                 motion: state.motion_removed(),
                 here: state.here,
-                opacity: state.radar_opacity(),
+                opacity: state.radar_opacity() * (1.0 - fade),
                 smooth: state.smooth,
                 density: site.scale,
             };

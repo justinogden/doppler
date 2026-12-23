@@ -30,6 +30,7 @@ rune bundle
 | ↑, ↓ | Go to a higher or lower tilt |
 | D | Dealias velocity, or show it as measured |
 | L | Go to your location |
+| N, or zoom out | Show the whole country. Zoom in anywhere to return to live radar |
 | S | Smooth, or show raw bins |
 | W | Show the warnings list |
 | 0, +, − | Recentre, zoom in, zoom out |
@@ -43,6 +44,8 @@ rune bundle
 - `dealias.rs` unfolds velocities that wrapped at the radar's limit.
 - `gpu.rs` and `map.wgsl` upload that grid once. The shader finds each pixel's range and azimuth, so
   panning, zooming and smoothing never touch the data again.
+- `mosaic.rs` fetches NOAA's national MRMS mosaic every two minutes while it's on show, and its past
+  hour.
 - `alerts.rs` polls `api.weather.gov` every 20 seconds for tornado and severe
   thunderstorm warnings.
 - `location.rs` asks macOS where you are, only when you choose to go there.

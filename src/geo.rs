@@ -118,6 +118,18 @@ impl Camera {
     }
 }
 
+/// The camera that fits the lower 48 states between the top bar and the dock.
+pub fn country(size: [f32; 2]) -> Camera {
+    const TOP: f32 = 56.0;
+    const BOTTOM: f32 = 96.0;
+    let (nw, se) = (Point::from_lat_lon(49.8, -125.5), Point::from_lat_lon(24.2, -66.0));
+    let (w, h) = (size[0].max(1.0) as f64, (size[1] - TOP - BOTTOM).max(1.0) as f64);
+    let zoom = (w / (se.x - nw.x)).min(h / (se.y - nw.y)).log2().clamp(MIN_ZOOM, MAX_ZOOM);
+    let mut camera = Camera { center: Point { x: (nw.x + se.x) / 2.0, y: (nw.y + se.y) / 2.0 }, zoom };
+    camera.pan(0.0, (TOP - BOTTOM) / 2.0);
+    camera
+}
+
 /// A camera move with an ease in and out, arcing out for long trips.
 #[derive(Clone, Copy, Debug)]
 pub struct Flight {

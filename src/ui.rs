@@ -1,7 +1,7 @@
 //! The interface over the map: the radar's name, the warnings, and one bar of controls.
 
 use rune::tok::TextStyle;
-use rune::{Anim, Color, Cursor, Cx, El, ScrollSpec, Shape, Transition, Tx, canvas, col, effect, el, row, spacer, text, text_input};
+use rune::{Anim, Color, Cursor, Cx, El, LineCap, ScrollSpec, Shape, Transition, Tx, canvas, col, effect, el, row, spacer, text, text_input};
 
 use crate::alerts::{Kind, Warning};
 use crate::geo::{self, PLACES, RANGE_M, Site};
@@ -12,16 +12,17 @@ const TITLE: TextStyle = TextStyle::new(13.5, 600.0);
 const BODY: TextStyle = TextStyle::new(13.0, 450.0);
 const STRONG: TextStyle = TextStyle::new(13.0, 550.0);
 const SMALL: TextStyle = TextStyle::new(11.5, 450.0).features("\"tnum\"");
-const CLOCK: TextStyle = TextStyle::new(13.0, 550.0).features("\"tnum\"");
-const VALUE: TextStyle = TextStyle::new(15.0, 600.0).features("\"tnum\"");
+const CONTROL: TextStyle = TextStyle::new(11.0, 550.0);
+const CLOCK: TextStyle = TextStyle::new(12.0, 550.0).features("\"tnum\"");
+const VALUE: TextStyle = TextStyle::new(13.5, 600.0).features("\"tnum\"");
 const TICK: TextStyle = TextStyle::new(10.0, 500.0).features("\"tnum\"");
 
 const MARGIN: f32 = 14.0;
 pub const PANEL_W: f32 = 320.0;
-const DOCK_W: f32 = 888.0;
-const DOCK_H: f32 = 98.0;
-const DOCK_PAD: f32 = 9.0;
-const LEGEND_W: f32 = 222.0;
+const DOCK_W: f32 = 728.0;
+const DOCK_H: f32 = 76.0;
+const DOCK_PAD: f32 = 8.0;
+const LEGEND_W: f32 = 190.0;
 
 fn ink() -> Color {
     Color::srgb(0xf1f4f9)
@@ -168,28 +169,30 @@ fn top_bar(s: &State, cx: &mut Cx<State>) -> El {
         .gap(8.0)
         .child(site_button(s))
         .child(locate_button(s))
+        .child(national_button(s))
         .child(spacer())
         .child(warning_button(s))
 }
 
 fn site_button(s: &State) -> El {
-    let (color, status) = match (s.link, s.age()) {
+    let (color, status) = match (s.shown_link(), s.age()) {
         (Link::Connecting, _) => (Color::srgb(0x7c8698), "Connecting".to_owned()),
         (Link::Offline, _) => (amber(), "No signal".to_owned()),
         (Link::Live, Some(age)) if s.is_live() => (Color::srgb(0x3ddc84), ago(age)),
         (Link::Live, age) => (amber(), age.map_or_else(|| "No echoes yet".to_owned(), ago)),
     };
+    let (name, detail) = if s.national { ("United States", "All radars") } else { (s.site.name, s.site.id) };
     let button = row()
         .key("site")
         .role("button")
-        .label(format!("Radar: {} {}, {status}. Change radar", s.site.id, s.site.name))
+        .label(format!("{name}, {status}. Change radar"))
         .h(34.0)
         .px(13.0)
         .gap(9.0)
         .items_center()
         .child(dot(7.0, color))
-        .child(text(s.site.name).font(TITLE).color(ink()))
-        .child(text(s.site.id).font(SMALL).color(soft()))
+        .child(text(name).font(TITLE).color(ink()))
+        .child(text(detail).font(SMALL).color(soft()))
         .child(el().w(1.0).h(13.0).fill(white(0.12)))
         .child(text(status).font(SMALL).color(soft()))
         .child(chevron())
@@ -216,6 +219,27 @@ fn locate_button(s: &State) -> El {
         .focusable(true)
         .on_press(State::locate)
         .child(canvas(arrow).size(13.0, 13.0));
+    glass(button).radius(17.0)
+}
+
+/// A globe: out to the whole country, and back.
+fn national_button(s: &State) -> El {
+    let color = if s.national { Color::srgb(0x5b9dff) } else { ink() };
+    let globe = "M7 1A6 6 0 1 1 7 13A6 6 0 1 1 7 1ZM7 1A2.7 6 0 1 1 7 13A2.7 6 0 1 1 7 1ZM1 7H13";
+    let name = if s.national { "Back to the radar" } else { "Show the whole country" };
+    let button = row()
+        .key("national")
+        .role("button")
+        .label(name)
+        .help(name)
+        .size(34.0, 34.0)
+        .items_center()
+        .justify_center()
+        .hover(white(0.05))
+        .press(white(0.09))
+        .focusable(true)
+        .on_press(State::toggle_national)
+        .child(canvas(Shape::new().stroke_svg(globe, 1.2, LineCap::Round, color)).size(14.0, 14.0));
     glass(button).radius(17.0)
 }
 
@@ -347,17 +371,17 @@ fn remaining(w: &Warning) -> String {
 // ---- the dock
 
 fn dock(s: &State) -> El {
-    let controls = row().w_full().h(44.0).items_center().child(products(s)).child(spacer()).child(legend(s)).child(spacer()).child(readout(s)).child(
+    let controls = row().w_full().h(34.0).items_center().child(products(s)).child(spacer()).child(legend(s)).child(spacer()).child(readout(s)).child(
         switch("smooth", "Smooth", "Smooth radar bins", s.smooth, |s| s.smooth = !s.smooth),
     );
-    let bar = col().key("dock").w(DOCK_W).h(DOCK_H).px(DOCK_PAD).pt(7.0).gap(5.0).child(timeline(s)).child(controls);
+    let bar = col().key("dock").w(DOCK_W).h(DOCK_H).px(DOCK_PAD).pt(6.0).gap(3.0).child(timeline(s)).child(controls);
     row()
         .key("dock-place")
         .absolute(0.0, (s.size[1] - DOCK_H - MARGIN - 2.0).max(0.0))
         .frame_motion(Anim::INSTANT)
         .w_full()
         .justify_center()
-        .child(solid(glass(bar).radius(16.0)).key("dock-surface").on_wheel(|_: &mut State, _, _| true))
+        .child(solid(glass(bar).radius(14.0)).key("dock-surface").on_wheel(|_: &mut State, _, _| true))
 }
 
 fn switch(key: &'static str, name: &'static str, label: &'static str, on: bool, flip: fn(&mut State)) -> El {
@@ -366,30 +390,31 @@ fn switch(key: &'static str, name: &'static str, label: &'static str, on: bool, 
         .role("switch")
         .label(label)
         .checked(on)
-        .h(32.0)
-        .px(12.0)
+        .h(24.0)
+        .px(8.0)
         .items_center()
-        .radius(9.0)
+        .radius(7.0)
         .fill(white(if on { 0.09 } else { 0.0 }))
         .hover(white(0.04))
         .focusable(true)
         .on_press(move |s: &mut State| flip(s))
-        .child(text(name).font(STRONG).color(if on { ink() } else { soft() }))
+        .child(text(name).font(CONTROL).color(if on { ink() } else { soft() }))
 }
 
-/// Play, the past hour, the time on show, and the tilt.
+/// Play, the past hour, the time on show, and one radar's tilt.
 fn timeline(s: &State) -> El {
-    const PLAY_W: f32 = 32.0;
-    const TIME_W: f32 = 150.0;
-    const TILT_W: f32 = 116.0;
-    const UNFOLD_W: f32 = 78.0;
-    const GAP: f32 = 12.0;
-    let velocity = s.product.moment() == Moment::Velocity;
-    let track = DOCK_W - 2.0 * DOCK_PAD - PLAY_W - TIME_W - TILT_W - 3.0 * GAP - if velocity { UNFOLD_W + GAP } else { 0.0 };
+    const PLAY_W: f32 = 28.0;
+    const TIME_W: f32 = 144.0;
+    const TILT_W: f32 = 92.0;
+    const UNFOLD_W: f32 = 58.0;
+    const GAP: f32 = 10.0;
+    let velocity = s.shown_product().moment() == Moment::Velocity;
+    let extras = [(velocity, UNFOLD_W), (!s.national, TILT_W)].into_iter().filter(|e| e.0).map(|e| e.1 + GAP).sum::<f32>();
+    let track = DOCK_W - 2.0 * DOCK_PAD - PLAY_W - TIME_W - 2.0 * GAP - extras;
     let mut bar = row()
         .key("timeline")
         .w_full()
-        .h(34.0)
+        .h(28.0)
         .gap(GAP)
         .items_center()
         .child(play_button(s).w(PLAY_W))
@@ -398,11 +423,11 @@ fn timeline(s: &State) -> El {
     if velocity {
         bar = bar.child(switch("unfold", "Dealias", "Correct velocities past the radar's limit", s.unfold, |s| s.unfold = !s.unfold).w(UNFOLD_W));
     }
-    bar.child(tilt_stepper(s).w(TILT_W))
+    if s.national { bar } else { bar.child(tilt_stepper(s).w(TILT_W)) }
 }
 
 fn play_button(s: &State) -> El {
-    let ready = s.frames().nth(1).is_some();
+    let ready = s.times().len() > 1;
     let color = if ready { ink() } else { soft().alpha(0.5) };
     let icon = if s.is_playing() {
         Shape::new().rounded_rect([1.5, 1.0, 3.2, 10.0], 1.0, color).rounded_rect([7.3, 1.0, 3.2, 10.0], 1.0, color)
@@ -414,10 +439,10 @@ fn play_button(s: &State) -> El {
         .role("button")
         .label(if s.is_playing() { "Pause" } else { "Play the past hour" })
         .disabled(!ready)
-        .h(32.0)
+        .h(28.0)
         .items_center()
         .justify_center()
-        .radius(9.0)
+        .radius(8.0)
         .hover(white(0.06))
         .press(white(0.1))
         .focusable(true)
@@ -425,52 +450,53 @@ fn play_button(s: &State) -> El {
         .child(canvas(icon).size(12.0, 12.0))
 }
 
-/// The past hour, with a mark for each scan. It fills in from the right as they load.
+/// The past hour, with a mark for each frame. It fills in from the right as they load.
 fn scrubber(s: &State, width: f32) -> El {
     const INSET: f32 = 7.0;
     let span = width - 2.0 * INSET;
     let place = |along: f32| INSET + along.clamp(0.0, 1.0) * span;
-    let count = s.frames().count();
-    let shown = s.scan().map_or(1.0, |scan| s.along(scan));
+    let times = s.times();
+    let count = times.len();
+    let shown = s.shown_ms().map_or(1.0, |ms| s.along(ms));
     let mut track = el()
         .key("scrubber")
         .role("slider")
         .label("Time")
         .range_value(s.frame_index() as f64, 0.0, count.saturating_sub(1) as f64)
         .w(width)
-        .h(32.0)
-        .radius(9.0)
+        .h(28.0)
+        .radius(8.0)
         .focusable(true)
         .on_step(|s: &mut State, by, _| s.step(by))
         .on_drag(|s: &mut State, d, tx| {
             tx.instant();
             s.scrub((d.x - INSET) / (d.w - 2.0 * INSET));
         });
-    let note = match s.history {
+    let note = match s.history() {
         History::Failed => Some(("Past scans unavailable. Trying again.", amber())),
         History::Loading => Some(("Loading the past hour", soft())),
         History::Complete => None,
     };
     track = match note.filter(|_| count < 2) {
-        Some((note, color)) => track.child(text(note).font(SMALL).color(color).absolute(INSET, 8.5).inert()),
-        None => track.child(el().absolute(INSET, 14.5).w(span).h(3.0).radius(1.5).fill(white(0.09)).inert()),
+        Some((note, color)) => track.child(text(note).font(SMALL).color(color).absolute(INSET, 6.5).inert()),
+        None => track.child(el().absolute(INSET, 12.5).w(span).h(3.0).radius(1.5).fill(white(0.09)).inert()),
     };
-    for scan in s.frames() {
-        let x = place(s.along(scan));
-        let mark = el().key(format!("mark-{}-{}", scan.id.0, scan.id.1)).absolute(x - 1.0, 12.0).w(2.0).h(8.0).radius(1.0);
+    for ms in times {
+        let x = place(s.along(ms));
+        let mark = el().key(format!("mark-{ms}")).absolute(x - 1.0, 10.0).w(2.0).h(8.0).radius(1.0);
         track = track.child(mark.fill(white(0.38)).frame_motion(Anim::INSTANT).inert());
     }
     if count > 0 {
-        let knob = el().key("knob").absolute(place(shown) - 5.5, 10.5).size(11.0, 11.0).radius(5.5).fill(ink());
+        let knob = el().key("knob").absolute(place(shown) - 5.5, 8.5).size(11.0, 11.0).radius(5.5).fill(ink());
         track = track.child(knob.outline(2.0, 0.0, Color::srgb(0x12161d)).frame_motion(Anim::INSTANT).inert());
     }
     track
 }
 
-/// When the scan on show began. Press it to return to the newest.
+/// When the frame on show began. Press it to return to the newest.
 fn shown_time(s: &State) -> El {
-    let Some(scan) = s.scan() else { return el() };
-    let time = jiff::Timestamp::from_millisecond(scan.start_ms).unwrap_or_default();
+    let Some(ms) = s.shown_ms() else { return el() };
+    let time = jiff::Timestamp::from_millisecond(ms).unwrap_or_default();
     let clock = time.to_zoned(jiff::tz::TimeZone::system()).strftime("%-I:%M %p").to_string();
     let (color, note) = match (s.at_newest(), s.is_live()) {
         (true, true) => (Color::srgb(0x3ddc84), "Live".to_owned()),
@@ -481,11 +507,11 @@ fn shown_time(s: &State) -> El {
         .key("time")
         .role("button")
         .label(format!("Showing {clock}, {note}. Return to the newest scan"))
-        .h(32.0)
+        .h(28.0)
         .px(8.0)
         .gap(8.0)
         .items_center()
-        .radius(9.0)
+        .radius(8.0)
         .hover(white(if s.at_newest() { 0.0 } else { 0.05 }))
         .focusable(true)
         .on_press(State::show_newest)
@@ -503,10 +529,10 @@ fn tilt_stepper(s: &State) -> El {
             .role("button")
             .label(label)
             .disabled(!on)
-            .size(28.0, 28.0)
+            .size(24.0, 20.0)
             .items_center()
             .justify_center()
-            .radius(7.5)
+            .radius(6.5)
             .hover(white(if on { 0.07 } else { 0.0 }))
             .focusable(true)
             .on_press(move |s: &mut State| s.step_tilt(by))
@@ -516,10 +542,10 @@ fn tilt_stepper(s: &State) -> El {
         .key("tilt")
         .role("group")
         .label(format!("Tilt {:.1} degrees", s.tilt))
-        .h(32.0)
+        .h(24.0)
         .px(2.0)
         .items_center()
-        .radius(9.5)
+        .radius(7.0)
         .fill(white(0.05))
         .child(arrow("tilt-down", "Lower tilt", down, vec![[1.5, 3.5], [5.0, 7.0], [8.5, 3.5]], -1))
         .child(row().grow(1.0).justify_center().child(text(format!("{:.1}\u{b0}", s.tilt)).font(CLOCK).color(ink())))
@@ -527,24 +553,24 @@ fn tilt_stepper(s: &State) -> El {
 }
 
 fn products(s: &State) -> El {
-    let mut group = row().key("products").role("radiogroup").label("Product").padding(3.0).radius(10.0).fill(white(0.05));
+    let mut group = row().key("products").role("radiogroup").label("Product").padding(2.5).radius(8.0).fill(white(0.05));
     for product in Product::ALL {
-        let on = s.product == product;
+        let on = s.shown_product() == product;
         group = group.child(
             row()
                 .key(product.name())
                 .role("radio")
                 .label(product.name())
                 .checked(on)
-                .h(32.0)
-                .px(11.0)
+                .h(23.0)
+                .px(8.0)
                 .items_center()
-                .radius(7.5)
+                .radius(6.0)
                 .fill(white(if on { 0.13 } else { 0.0 }))
                 .hover(white(if on { 0.0 } else { 0.04 }))
                 .focusable(true)
-                .on_press(move |s: &mut State| s.product = product)
-                .child(text(product.name()).font(STRONG).color(if on { ink() } else { soft() })),
+                .on_press(move |s: &mut State| s.choose(product))
+                .child(text(product.name()).font(CONTROL).color(if on { ink() } else { soft() })),
         );
     }
     group
@@ -552,27 +578,32 @@ fn products(s: &State) -> El {
 
 fn legend(s: &State) -> El {
     const STEPS: usize = 84;
-    let (lo, hi) = s.product.range();
+    let product = s.shown_product();
+    let (lo, hi) = product.range();
     let place = |value: f32| ((value - lo) / (hi - lo)).clamp(0.0, 1.0) * LEGEND_W;
-    let mut bar = row().key("bar").absolute(0.0, 12.0).w(LEGEND_W).h(8.0).clip_rounded(4.0);
+    let mut bar = row().key("bar").absolute(0.0, 9.0).w(LEGEND_W).h(8.0).clip_rounded(4.0);
     for i in 0..STEPS {
-        let [r, g, b, a] = s.product.color(lo + (i as f32 + 0.5) / STEPS as f32 * (hi - lo));
+        let [r, g, b, a] = product.color(lo + (i as f32 + 0.5) / STEPS as f32 * (hi - lo));
         bar = bar.child(el().w(LEGEND_W / STEPS as f32).h(8.0).fill(rgb([r, g, b]).alpha(a as f32 / 255.0)));
     }
-    let mut scale = el().key("legend").inert().w(LEGEND_W).h(38.0).child(bar);
-    for tick in s.product.ticks() {
+    let mut scale = el().key("legend").inert().w(LEGEND_W).h(34.0).child(bar);
+    for tick in product.ticks() {
         scale = scale.child(
             row()
                 .key(format!("tick-{tick}"))
-                .absolute(place(*tick) - 15.0, 24.0)
+                .absolute(place(*tick) - 15.0, 20.0)
                 .w(30.0)
                 .justify_center()
                 .child(text(tick.to_string()).font(TICK).color(soft())),
         );
     }
-    if let Some(value) = probe(s).and_then(|p| p.value) {
+    let value = match s.national {
+        true => national_probe(s).and_then(|p| p.0),
+        false => probe(s).and_then(|p| p.value),
+    };
+    if let Some(value) = value {
         let marker = el().w(3.0).h(16.0).radius(1.5).fill(ink()).outline(1.5, 0.0, Color::srgb(0x0d1117));
-        scale = scale.child(marker.key("marker").absolute(place(value) - 1.5, 8.0).frame_motion(Anim::INSTANT));
+        scale = scale.child(marker.key("marker").absolute(place(value) - 1.5, 5.0).frame_motion(Anim::INSTANT));
     }
     scale
 }
@@ -595,10 +626,25 @@ fn probe(s: &State) -> Option<Probe> {
     Some(Probe { value, miles: metres / 1609.344, bearing, feet })
 }
 
+/// The national reflectivity under the pointer, and the nearest city.
+fn national_probe(s: &State) -> Option<(Option<f32>, &'static str)> {
+    const CITY: u32 = 40_000;
+    let (mosaic, at) = (s.mosaic()?, s.camera.unproject(s.pointer?, s.size));
+    let away = |p: &geo::Place| (p.at.x - at.x).hypot(p.at.y - at.y);
+    let city = PLACES.iter().take_while(|p| p.population >= CITY).min_by(|a, b| away(a).total_cmp(&away(b)))?;
+    crate::mosaic::covers(at).then(|| (mosaic.half.sample(at), city.name))
+}
+
 fn readout(s: &State) -> El {
+    let echo = |v: Option<f32>| v.map_or_else(|| "No echo".to_owned(), |v| s.shown_product().format(v));
     let (value, detail) = match (probe(s), s.sweep()) {
+        _ if s.national => match (national_probe(s), s.mosaic()) {
+            (Some((value, city)), _) => (echo(value), format!("Near {city}")),
+            (None, Some(_)) => ("dBZ".to_owned(), "All radars".to_owned()),
+            (None, None) => ("\u{2013}".to_owned(), "Waiting for radar".to_owned()),
+        },
         (Some(p), _) => (
-            p.value.map_or_else(|| "No echo".to_owned(), |v| s.product.format(v)),
+            echo(p.value),
             format!("{:.0} mi {} \u{b7} {} ft", p.miles, geo::compass(p.bearing), thousands((p.feet / 100.0).round() as i64 * 100)),
         ),
         (None, Some(_)) => (s.product.unit().to_owned(), about(s)),
@@ -606,10 +652,10 @@ fn readout(s: &State) -> El {
     };
     col()
         .key("readout")
-        .w(138.0)
+        .w(128.0)
         .gap(1.0)
         .child(text(value).font(VALUE).color(ink()))
-        .child(text(detail).font(SMALL).color(soft()))
+        .child(text(detail).font(SMALL).color(soft()).w_full().truncate())
 }
 
 /// What to know about the product on show while the pointer is elsewhere.
@@ -699,6 +745,7 @@ pub const SCENES: &[Scene] = &[
     ("correlation", |s| s.product = Product::Correlation),
     ("tilt", |s| s.tilt = 1.8),
     ("here", |s| s.here = Some(geo::Point::from_lat_lon(36.53, -87.36))),
+    ("national", |s| (s.national, s.camera) = (true, geo::country(s.size))),
     ("raw", |s| s.smooth = false),
     ("warnings", |s| s.list_open = true),
     ("picker", |s| s.picker = Some(crate::Picker { query: Default::default(), index: 0 })),
