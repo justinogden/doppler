@@ -1,28 +1,28 @@
 <script setup lang="ts">
 const details = [
   {
-    name: 'All 155 radars',
-    text: 'Click any site on the map, or press ⌘K and type its name.',
+    name: 'Radar sites',
+    text: 'View live data from any of 155 NEXRAD sites across the country.',
   },
   {
-    name: 'New data as it’s scanned',
-    text: 'Each slice reaches the map a few seconds after the radar scans it, so you don’t wait for a full sweep.',
+    name: 'Live updates',
+    text: 'New radar data appears on the map a few seconds after it’s scanned.',
   },
   {
-    name: 'Every tilt',
-    text: 'Use the up and down arrows to climb through the storm, one radar angle at a time.',
+    name: 'Tilt selection',
+    text: 'View the radar’s higher elevation angles to see further up into a storm.',
   },
   {
-    name: 'A reading at the pointer',
-    text: 'Point anywhere to see the value there, how far it is from the radar, and how high the beam is.',
+    name: 'Pointer readout',
+    text: 'See the radar value, distance from the radar, and beam height at any point on the map.',
   },
   {
     name: 'Your location',
-    text: 'Press L to fly to where you are. macOS asks for permission the first time.',
+    text: 'Center the map on where you are. Doppler only asks for your location when you use this.',
   },
   {
-    name: 'Nothing piling up',
-    text: 'Radar data stays in memory and is never written to your disk.',
+    name: 'Memory only',
+    text: 'Radar data is kept in memory and isn’t saved to disk.',
   },
 ]
 </script>
@@ -32,11 +32,6 @@ const details = [
 
   <header class="wrap">
     <a href="/" aria-label="Doppler home"><img src="/images/icon.png" width="40" height="40" alt="" /></a>
-    <nav aria-label="Page">
-      <a href="#views">Views</a>
-      <a href="#national">National</a>
-      <a href="#warnings">Warnings</a>
-    </nav>
     <DownloadButton small />
   </header>
 
@@ -44,14 +39,13 @@ const details = [
     <section class="hero wrap">
       <div class="intro">
         <h1>Doppler</h1>
-        <p class="claim">Live weather radar, native on the Mac.</p>
+        <p class="claim">Live weather radar for your Mac.</p>
         <p class="lede">
-          Watch storms move, see the wind inside them, and read every tornado and severe thunderstorm
-          warning on one map.
+          View live NEXRAD radar with tornado and severe thunderstorm warnings from the National Weather
+          Service.
         </p>
         <div class="action">
           <DownloadButton />
-          <span class="muted">For Macs with Apple silicon</span>
         </div>
       </div>
       <picture class="window">
@@ -59,7 +53,7 @@ const details = [
         <img
           src="/images/hero-2560.webp"
           srcset="/images/hero-1280.webp 1280w, /images/hero-2560.webp 2560w"
-          sizes="(min-width: 1100px) 64vw, 100vw"
+          sizes="(min-width: 1080px) 640px, 100vw"
           width="2560"
           height="1640"
           fetchpriority="high"
@@ -68,29 +62,17 @@ const details = [
       </picture>
     </section>
 
-    <section id="views" class="wrap">
-      <div class="heading">
-        <h2>One storm, four views</h2>
-        <p class="lede">
-          Severe storms near Buffalo, New York, on December 24, 2026. All four come from the same radar
-          at the same moment.
-        </p>
-      </div>
+    <section class="wrap">
+      <h2>Radar views</h2>
       <ProductViews />
     </section>
 
-    <section id="national" class="wrap">
-      <div class="heading">
-        <h2>Start with the whole country</h2>
-        <p class="lede">
-          Zoom out to see the lower 48 on one map, and press Space to loop the past hour. Zoom in on a
-          storm and Doppler switches to a live radar nearby.
-        </p>
-      </div>
+    <section class="wrap">
+      <h2>National radar</h2>
       <NationalLoop />
     </section>
 
-    <section id="warnings" class="wrap blocks">
+    <section class="wrap blocks">
       <div class="block">
         <img
           class="window"
@@ -100,10 +82,10 @@ const details = [
           loading="lazy"
           alt="A tornado warning outlined in red over Muhlenberg County, Kentucky, with its full text beside the map."
         />
-        <h3>Warnings in full</h3>
+        <h3>Weather warnings</h3>
         <p class="muted">
           Doppler checks the National Weather Service every 20 seconds for tornado and severe
-          thunderstorm warnings. Click an outline to read what it says.
+          thunderstorm warnings. Each one is outlined on the map, with its full text available.
         </p>
       </div>
       <div class="block">
@@ -115,10 +97,9 @@ const details = [
           loading="lazy"
           alt="One storm split down the middle: square radar bins on the left, smoothed echoes on the right."
         />
-        <h3>Raw or smooth</h3>
+        <h3>Smoothing</h3>
         <p class="muted">
-          Press S to switch between the radar’s own bins, on the left, and smoothed echoes, on the
-          right.
+          View the raw radar data (left) or a smoothed version that’s easier on the eyes (right).
         </p>
       </div>
     </section>
@@ -133,10 +114,9 @@ const details = [
     </section>
 
     <section class="closing wrap">
-      <img src="/images/icon.png" width="128" height="128" loading="lazy" alt="" />
+      <img src="/images/icon.png" width="96" height="96" loading="lazy" alt="" />
       <h2>Get Doppler</h2>
       <DownloadButton />
-      <p class="muted">For Macs with Apple silicon</p>
     </section>
   </main>
 
@@ -167,29 +147,12 @@ const details = [
 header {
   display: flex;
   align-items: center;
-  gap: 24px;
+  justify-content: space-between;
   height: 64px;
 }
 
 header img {
   width: 40px;
-}
-
-nav {
-  display: flex;
-  gap: 24px;
-  margin-right: auto;
-  font-size: 14px;
-}
-
-nav a {
-  color: var(--muted);
-  text-decoration: none;
-  transition: color 0.15s;
-}
-
-nav a:hover {
-  color: var(--text);
 }
 
 section {
@@ -202,30 +165,24 @@ section + section {
 
 .hero {
   display: grid;
-  grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+  grid-template-columns: minmax(0, 3fr) minmax(0, 5fr);
   align-items: center;
   gap: 48px;
-  min-height: min(calc(100svh - 64px), 860px);
-  padding-block: 48px;
-}
-
-.hero + section {
-  padding-top: var(--section);
-  scroll-margin-top: calc(-1 * var(--section));
+  padding-block: 72px 96px;
 }
 
 h1 {
   margin-left: -0.05em;
-  font-size: clamp(72px, 7.2vw, 104px);
+  font-size: 64px;
   font-weight: 450;
   line-height: 1;
   letter-spacing: -0.06em;
 }
 
 .claim {
-  padding-top: 24px;
-  font-size: 24px;
-  line-height: 32px;
+  padding-top: 16px;
+  font-size: 20px;
+  line-height: 28px;
   letter-spacing: -0.04em;
 }
 
@@ -234,20 +191,11 @@ h1 {
 }
 
 .action {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px 16px;
-  padding-top: 32px;
-  font-size: 14px;
+  padding-top: 24px;
 }
 
-.heading {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: last baseline;
-  gap: 24px;
-  padding-bottom: 48px;
+section > h2 {
+  padding-bottom: 32px;
 }
 
 .blocks {
@@ -298,16 +246,11 @@ dd {
 }
 
 .closing img {
-  width: 128px;
+  width: 96px;
 }
 
 .closing h2 {
   padding-block: 16px 32px;
-}
-
-.closing p {
-  padding-top: 16px;
-  font-size: 14px;
 }
 
 footer {
@@ -319,36 +262,25 @@ footer {
   line-height: 20px;
 }
 
-@media (max-width: 1099px) {
+@media (max-width: 959px) {
   .hero {
     grid-template-columns: minmax(0, 1fr);
-    min-height: 0;
   }
 }
 
 @media (max-width: 767px) {
-  header {
-    justify-content: space-between;
-  }
-
-  nav {
-    display: none;
-  }
-
   .hero {
     gap: 40px;
-    padding-block: 32px 0;
+    padding-block: 32px 64px;
   }
 
-  .heading,
   .blocks,
   .details {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .heading {
-    gap: 16px;
-    padding-bottom: 32px;
+  section > h2 {
+    padding-bottom: 24px;
   }
 
   .blocks {

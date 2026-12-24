@@ -3,25 +3,25 @@ const views = [
   {
     id: 'reflectivity',
     name: 'Reflectivity',
-    text: 'How strongly the storm echoes, in dBZ. Orange and red mark the heaviest rain and hail.',
+    text: 'This is the radar picture you know from the evening news. The radar sends out a pulse and measures how much of it bounces back from the rain, snow, or hail it hits. Light rain shows up in greens, and heavier rain moves into yellow, orange, and red.',
     alt: 'Reflectivity: a band of green, yellow and orange echoes runs from Jamestown through Buffalo to Lake Ontario.',
   },
   {
     id: 'velocity',
     name: 'Velocity',
-    text: 'Wind toward the radar in green, away from it in red. Doppler unfolds speeds past the radar’s limit.',
+    text: 'Velocity shows how fast the wind is carrying rain toward the radar or away from it. Green is coming toward the radar and red is moving away. When a patch of bright green sits right up against bright red, the wind is changing direction over a very short distance, and that can mean the storm is rotating.',
     alt: 'Velocity: green to the south and west of Buffalo, red to the north and east.',
   },
   {
     id: 'storm-relative',
     name: 'Storm relative',
-    text: 'The same wind with the storm’s own motion taken off, which makes rotation easier to find.',
+    text: 'A storm that’s racing along at 50 miles an hour can hide what the wind is doing inside it. This view subtracts the storm’s own movement, so you see the wind as if you were traveling along with it. Rotation that’s hard to pick out in regular velocity is often much easier to see here.',
     alt: 'Storm-relative velocity: the same storm with its own motion removed, leaving a red band through Buffalo beside green.',
   },
   {
     id: 'correlation',
     name: 'Correlation',
-    text: 'How alike the targets are. Rain sits close to 1. Lower values can be hail, birds or debris.',
+    text: 'Correlation tells you how much the things in the air look like each other. Raindrops are all pretty similar, so plain rain fills the map with deep red. Hail, melting snow, birds, and bugs are more of a jumble and show up in other colors.',
     alt: 'Correlation coefficient: mostly deep red values near 1, with scattered lower values.',
   },
 ]
@@ -79,7 +79,7 @@ function move(event: KeyboardEvent) {
           <img
             :src="`/images/${view.id}-2560.webp`"
             :srcset="`/images/${view.id}-1280.webp 1280w, /images/${view.id}-2560.webp 2560w`"
-            sizes="(min-width: 1448px) 1400px, 100vw"
+            sizes="(min-width: 1080px) 1032px, 100vw"
             width="2560"
             height="1640"
             loading="lazy"
@@ -143,6 +143,10 @@ button[aria-selected='true'] {
   transition:
     opacity 0.18s,
     visibility 0.18s;
+}
+
+.panel p {
+  max-width: 46em;
 }
 
 .shown {

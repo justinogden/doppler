@@ -46,8 +46,7 @@ function toggle() {
       </video>
     </div>
     <figcaption class="muted">
-      <span>Recorded in Doppler, December 24, 2026.</span>
-      <button type="button" @click="toggle">{{ playing ? 'Pause the loop' : 'Play the loop' }}</button>
+      <button type="button" @click="toggle">{{ playing ? 'Pause' : 'Play' }}</button>
     </figcaption>
   </figure>
 </template>
@@ -58,16 +57,12 @@ video {
 }
 
 figcaption {
-  display: flex;
-  justify-content: space-between;
-  gap: 24px;
   padding-top: 16px;
   font-size: 14px;
   line-height: 20px;
 }
 
 button {
-  flex: none;
   padding: 0;
   border: 0;
   background: none;
