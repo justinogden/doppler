@@ -51,6 +51,14 @@ pub fn distance_bearing(a: Point, b: Point) -> (f64, f64) {
     (east.hypot(north).atan2(up) * EARTH_M, east.atan2(north).to_degrees().rem_euclid(360.0))
 }
 
+/// Where a great circle from `a` comes to after `metres`, setting out at `bearing` degrees.
+pub fn destination(a: Point, metres: f64, bearing: f64) -> Point {
+    let (lat, arc, bearing) = (a.lat().to_radians(), metres / EARTH_M, bearing.to_radians());
+    let to = (lat.sin() * arc.cos() + lat.cos() * arc.sin() * bearing.cos()).asin();
+    let east = (bearing.sin() * arc.sin() * lat.cos()).atan2(arc.cos() - lat.sin() * to.sin());
+    Point::from_lat_lon(to.to_degrees(), a.lon() + east.to_degrees())
+}
+
 pub fn compass(bearing: f64) -> &'static str {
     const NAMES: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
     NAMES[(bearing / 45.0).round() as usize % 8]
@@ -219,6 +227,15 @@ mod tests {
         assert!((d - 307_000.0).abs() < 2_000.0, "{d}");
         assert_eq!(compass(b), "S");
         assert!(b > 180.0, "{b}");
+    }
+
+    #[test]
+    fn a_destination_is_as_far_and_in_the_direction_asked() {
+        let from = site("KTLX").unwrap().at;
+        for (metres, bearing) in [(500.0, 12.0), (307_000.0, 190.0), (2_400_000.0, 71.0)] {
+            let (d, b) = distance_bearing(from, destination(from, metres, bearing));
+            assert!((d - metres).abs() < 0.5 && (b - bearing).abs() < 1e-3, "{d} {b}");
+        }
     }
 
     #[test]
