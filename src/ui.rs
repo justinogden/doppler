@@ -4,9 +4,10 @@ use rune::tok::TextStyle;
 use rune::{Anim, Color, Cursor, Cx, El, LineCap, ScrollSpec, Shape, Transition, Tx, canvas, col, effect, el, row, spacer, text, text_input};
 
 use crate::alerts::{Kind, Warning};
+use crate::favorites::{self, Favorite};
 use crate::geo::{self, PLACES, RANGE_M, Site};
 use crate::palette::{Moment, Product};
-use crate::{History, Link, Motion, State, gpu};
+use crate::{Choice, History, Link, Motion, State, gpu};
 
 const TITLE: TextStyle = TextStyle::new(13.5, 600.0);
 const BODY: TextStyle = TextStyle::new(13.0, 450.0);
@@ -74,6 +75,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.picker.is_some() {
         root = root.child(picker(s, cx));
+    }
+    if s.favorites_panel.is_some() {
+        root = root.child(favorites_panel(s, cx));
     }
     root
 }
@@ -170,6 +174,7 @@ fn top_bar(s: &State, cx: &mut Cx<State>) -> El {
         .child(site_button(s))
         .child(locate_button(s))
         .child(national_button(s))
+        .child(favorites_button(s))
         .child(spacer())
         .child(warning_button(s))
 }
@@ -199,7 +204,10 @@ fn site_button(s: &State) -> El {
         .hover(white(0.05))
         .press(white(0.09))
         .focusable(true)
-        .on_press(|s: &mut State, tx: &mut Tx| if s.picker.is_some() { s.picker = None } else { s.open_picker(tx) });
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.favorites_panel = None;
+            if s.picker.is_some() { s.picker = None } else { s.open_picker(tx) }
+        });
     glass(button).radius(17.0)
 }
 
@@ -240,6 +248,29 @@ fn national_button(s: &State) -> El {
         .focusable(true)
         .on_press(State::toggle_national)
         .child(canvas(Shape::new().stroke_svg(globe, 1.2, LineCap::Round, color)).size(14.0, 14.0));
+    glass(button).radius(17.0)
+}
+
+/// A star: saved places, and a way back to them.
+fn favorites_button(s: &State) -> El {
+    let saved = s.favorites.iter().any(|f| f.showing(s.camera, s.national));
+    let open = s.favorites_panel.is_some();
+    let color = if saved || open { Color::srgb(0x5b9dff) } else { ink() };
+    let star = "M7 1.15 8.55 5.05 12.75 5.2 9.45 7.85 10.55 11.9 7 9.55 3.45 11.9 4.55 7.85 1.25 5.2 5.45 5.05Z";
+    let name = if open { "Hide favorites" } else { "Favorite locations" };
+    let button = row()
+        .key("favorites")
+        .role("button")
+        .label(name)
+        .help(name)
+        .size(34.0, 34.0)
+        .items_center()
+        .justify_center()
+        .hover(white(0.05))
+        .press(white(0.09))
+        .focusable(true)
+        .on_press(State::toggle_favorites)
+        .child(canvas(Shape::new().stroke_svg(star, 1.2, LineCap::Round, color)).size(14.0, 14.0));
     glass(button).radius(17.0)
 }
 
@@ -687,7 +718,7 @@ fn picker(s: &State, cx: &mut Cx<State>) -> El {
     let field = text_input(&picker.query, TextStyle::new(14.5, 450.0))
         .key("search")
         .label("Find a radar")
-        .placeholder("Find a radar by city or ID", soft())
+        .placeholder("Find a favorite or radar", soft())
         .color(ink())
         .w_full()
         .px(14.0)
@@ -695,12 +726,15 @@ fn picker(s: &State, cx: &mut Cx<State>) -> El {
         .on_edit(|s: &mut State| &mut s.picker.get_or_insert_with(|| crate::Picker { query: Default::default(), index: 0 }).query)
         .on_key(|s: &mut State, e, _: &mut Tx| s.on_picker_key(e));
     let mut rows = col().w_full().padding(6.0).gap(1.0);
-    let found = s.matches();
+    let found = s.choices();
     if found.is_empty() {
-        rows = rows.child(text("No radar by that name").font(BODY).color(soft()).px(10.0).py(9.0));
+        rows = rows.child(text("No favorite or radar by that name").font(BODY).color(soft()).px(10.0).py(9.0));
     }
-    for (i, site) in found.into_iter().enumerate() {
-        rows = rows.child(site_row(s, site, i == picker.index));
+    for (i, choice) in found.into_iter().enumerate() {
+        rows = rows.child(match choice {
+            Choice::Favorite(index) => picker_favorite_row(s, index, i == picker.index),
+            Choice::Radar(site) => site_row(s, site, i == picker.index),
+        });
     }
     let panel = glass(col().w(PANEL_W).child(field).child(el().w_full().h(1.0).fill(white(0.07))).child(rows))
         .key("picker")
@@ -734,6 +768,133 @@ fn site_row(s: &State, site: &'static Site, highlighted: bool) -> El {
         .child(text(format!("{} mi", thousands(miles.round() as i64))).font(SMALL).color(soft()))
 }
 
+fn picker_favorite_row(s: &State, index: usize, highlighted: bool) -> El {
+    let Some(favorite) = s.favorites.get(index) else { return el() };
+    let detail = favorite_detail(favorite);
+    row()
+        .key(format!("favorite-choice-{index}"))
+        .role("option")
+        .label(format!("{}, {detail}", favorite.name))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .items_center()
+        .radius(8.0)
+        .fill(white(if highlighted { 0.08 } else { 0.0 }))
+        .hover(white(0.05))
+        .on_press(move |s: &mut State| s.open_favorite(index))
+        .child(text(favorite.name.clone()).font(STRONG).color(ink()))
+        .child(text(detail).font(SMALL).color(soft()))
+        .child(spacer())
+        .child(text("Favorite").font(SMALL).color(soft()))
+}
+
+fn favorite_detail(favorite: &Favorite) -> String {
+    if favorite.national { "All radars".into() } else { favorite.radar().id.to_string() }
+}
+
+// ---- favorite locations
+
+fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
+    let Some(panel) = &s.favorites_panel else { return el() };
+    let mut body = col().w(PANEL_W);
+    if panel.naming {
+        let field = text_input(&panel.name, TextStyle::new(14.5, 450.0))
+            .key("favorite-name")
+            .label("Name this favorite")
+            .placeholder("Name this view", soft())
+            .color(ink())
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .max_len(favorites::NAME_LIMIT)
+            .on_edit(|s: &mut State| {
+                &mut s.favorites_panel.get_or_insert_with(|| crate::FavoritesPanel { name: Default::default(), index: 0, naming: true }).name
+            })
+            .on_key(|s: &mut State, e, _: &mut Tx| s.on_favorites_key(e));
+        body = body.child(field).child(el().w_full().h(1.0).fill(white(0.07))).child(
+            row()
+                .key("save-favorite")
+                .role("button")
+                .label("Save favorite")
+                .w_full()
+                .h(40.0)
+                .px(16.0)
+                .items_center()
+                .hover(white(0.05))
+                .on_press(State::save_favorite)
+                .child(text("Save this view").font(STRONG).color(ink())),
+        );
+    } else {
+        body = body.child(
+            row()
+                .key("begin-save")
+                .role("button")
+                .label("Save this view")
+                .w_full()
+                .h(40.0)
+                .px(16.0)
+                .items_center()
+                .hover(white(0.05))
+                .focusable(true)
+                .on_press(|s: &mut State, tx: &mut Tx| s.begin_save_favorite(tx))
+                .on_key(|s: &mut State, e, _: &mut Tx| s.on_favorites_key(e))
+                .child(text("Save this view").font(STRONG).color(ink())),
+        );
+        body = body.child(el().w_full().h(1.0).fill(white(0.07)));
+        let mut list = col().w_full().padding(6.0).gap(1.0).max_h((s.size[1] - 160.0).max(120.0)).scroll(ScrollSpec::default());
+        if s.favorites.is_empty() {
+            list = list.child(text("No favorites yet").font(BODY).color(soft()).px(10.0).py(9.0));
+        }
+        for (i, favorite) in s.favorites.iter().enumerate() {
+            list = list.child(favorite_row(favorite, i, i == panel.index));
+        }
+        body = body.child(list);
+    }
+    let panel = solid(glass(body)).key("favorites-panel").clip_rounded(13.0);
+    el().key("favorites-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .on_press(|s: &mut State| s.favorites_panel = None)
+        .child(panel.absolute(lead(cx), 52.0).on_press(|_: &mut State| {}))
+}
+
+fn favorite_row(favorite: &Favorite, index: usize, highlighted: bool) -> El {
+    let detail = favorite_detail(favorite);
+    row()
+        .key(format!("favorite-{index}"))
+        .role("option")
+        .label(format!("{}, {detail}", favorite.name))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .items_center()
+        .radius(8.0)
+        .fill(white(if highlighted { 0.08 } else { 0.0 }))
+        .hover(white(0.05))
+        .focusable(true)
+        .on_press(move |s: &mut State| s.open_favorite(index))
+        .on_key(|s: &mut State, e, _: &mut Tx| s.on_favorites_key(e))
+        .child(text(favorite.name.clone()).font(STRONG).color(ink()).grow(1.0).truncate())
+        .child(text(detail).font(SMALL).color(soft()))
+        .child(
+            row()
+                .key(format!("forget-{index}"))
+                .role("button")
+                .label(format!("Remove {}", favorite.name))
+                .size(22.0, 22.0)
+                .items_center()
+                .justify_center()
+                .radius(6.0)
+                .hover(white(0.08))
+                .on_press(move |s: &mut State| s.remove_favorite(index))
+                .child(text("\u{00d7}").font(STRONG).color(soft())),
+        )
+}
+
 // ---- states for headless snapshots
 
 type Scene = (&'static str, fn(&mut State));
@@ -748,6 +909,18 @@ pub const SCENES: &[Scene] = &[
     ("national", |s| (s.national, s.camera) = (true, geo::country(s.size))),
     ("raw", |s| s.smooth = false),
     ("warnings", |s| s.list_open = true),
-    ("picker", |s| s.picker = Some(crate::Picker { query: Default::default(), index: 0 })),
+    ("picker", |s| {
+        s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false)];
+        s.picker = Some(crate::Picker { query: Default::default(), index: 0 });
+    }),
+    ("favorites", |s| {
+        s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false), Favorite::capture("United States", geo::country(s.size), s.site, true)];
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 0, naming: false });
+    }),
+    ("favorite-name", |s| {
+        let mut name = rune::TextEdit::default();
+        name.replace_text("Oklahoma City");
+        s.favorites_panel = Some(crate::FavoritesPanel { name, index: 0, naming: true });
+    }),
 ];
 

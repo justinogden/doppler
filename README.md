@@ -24,7 +24,9 @@ To release, set the version in `Cargo.toml`, push to `main`, then push a matchin
 | --- | --- |
 | Drag, or scroll with two fingers | Pan |
 | Pinch, turn a mouse wheel, or hold ⌘ and scroll | Zoom |
-| Click a dot, or press ⌘K | Change radar |
+| Click a dot, or press ⌘K | Change radar, or jump to a favorite |
+| Click the star, or press F | Show favorite locations |
+| ⌘D | Save this view as a favorite |
 | Click a warning | Read it |
 | 1, 2, 3, 4 | Reflectivity, velocity, storm-relative velocity, correlation coefficient |
 | Space | Play or pause the past hour |
@@ -51,6 +53,7 @@ To release, set the version in `Cargo.toml`, push to `main`, then push a matchin
 - `alerts.rs` polls `api.weather.gov` every 20 seconds for tornado and severe
   thunderstorm warnings.
 - `location.rs` asks macOS where you are, only when you choose to go there.
+- `favorites.rs` keeps named views, and the radar that belongs with each.
 - `ui.rs` lays out the controls and city names.
 
 Storm-relative velocity takes off the motion given in the selected or nearest warning. Without one it
