@@ -32,9 +32,11 @@ To release, set the version in `Cargo.toml`, push to `main`, then push a matchin
 | ↑, ↓ | Go to a higher or lower tilt |
 | D | Dealias velocity, or show it as measured |
 | L | Go to your location |
+| M | Measure: click two points, or drag from one to the other. Drag an end to move it, Esc to clear |
 | N, or zoom out | Show the whole country. Zoom in anywhere to return to live radar |
 | S | Smooth, or show raw bins |
 | W | Show the warnings list |
+| T | Switch between dark and light |
 | 0, +, − | Recentre, zoom in, zoom out |
 
 ## How it works
@@ -52,6 +54,7 @@ To release, set the version in `Cargo.toml`, push to `main`, then push a matchin
   thunderstorm warnings.
 - `location.rs` asks macOS where you are, only when you choose to go there.
 - `ui.rs` lays out the controls and city names.
+- `theme.rs` holds the dark and light colours of the controls and the map.
 
 Storm-relative velocity takes off the motion given in the selected or nearest warning. Without one it
 uses the wind the radar measures between 1 and 6 km up, and says so.

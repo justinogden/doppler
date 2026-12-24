@@ -17,10 +17,11 @@ use rune_gpu::{
 
 use crate::State;
 use crate::alerts::Warning;
-use crate::geo::{Camera, ORIGIN, Point, RANGE_M, SITES};
+use crate::geo::{Camera, EARTH_M, ORIGIN, Point, RANGE_M, SITES, destination, distance_bearing};
 use crate::mosaic::{self, Grid, Mosaic};
 use crate::palette::{Moment, Product};
 use crate::sweep::Sweep;
+use crate::theme::Theme;
 
 /// The effect slot the map paints.
 pub const MAP: u32 = 1;
@@ -43,6 +44,7 @@ struct View {
     c: [f32; 4],
     d: [f32; 4],
     e: [f32; 4],
+    ink: [f32; 4],
 }
 
 /// How one kind of line is drawn. Widths are in points.
@@ -52,15 +54,13 @@ struct Stroke {
     round: bool,
 }
 
-const fn white(width: f32, alpha: f32) -> Stroke {
-    Stroke { width, color: [0.86, 0.91, 1.0, alpha], round: false }
+fn line(width: f32, [r, g, b]: [f32; 3], alpha: f32) -> Stroke {
+    Stroke { width, color: [r, g, b, alpha], round: false }
 }
 
-const fn shade(width: f32, alpha: f32) -> Stroke {
-    Stroke { width, color: [0.02, 0.03, 0.05, alpha], round: false }
+fn opaque([r, g, b]: [f32; 3]) -> [f32; 4] {
+    [r, g, b, 1.0]
 }
-
-const LAND: [f32; 4] = [0.082, 0.094, 0.118, 1.0];
 
 /// The basemap's layers, in file order.
 #[derive(Clone, Copy, PartialEq)]
@@ -121,6 +121,7 @@ struct Engine {
     sweeps: Vec<SweepTexture>,
     grids: Vec<GridTexture>,
     shapes: Option<Shapes>,
+    ruler: Option<Ruler>,
 }
 
 impl Engine {
@@ -160,6 +161,7 @@ impl Engine {
             sweeps: Vec::new(),
             grids: Vec::new(),
             shapes: None,
+            ruler: None,
         }
     }
 
@@ -262,9 +264,11 @@ impl Engine {
         let pipelines = &self.pipelines[&format];
         let pen = Pen { pipelines, base, density: scene.density };
         let zoom = scene.camera.zoom;
+        let paint = scene.theme.paint();
+        let (ink, halo) = (paint.ink, paint.halo);
 
         pass.set_pipeline(&pipelines.fill);
-        pass.set_immediates(0, bytemuck::bytes_of(&View { b: LAND, ..base }));
+        pass.set_immediates(0, bytemuck::bytes_of(&View { b: opaque(paint.land), ..base }));
         pass.set_vertex_buffer(0, self.land.slice(..));
         pass.set_index_buffer(self.land_indices.slice(..), IndexFormat::Uint32);
         pass.draw_indexed(0..self.land_count, 0, 0..1);
@@ -294,16 +298,16 @@ impl Engine {
         if counties > 0.0 {
             // Up close, echoes often cover the whole view: the lines need to hold up over them.
             let close = fade(16.0, 17.5);
-            layer(Layer::County, shade(2.4, 0.3 * close));
-            layer(Layer::County, white(1.0, (0.11 + 0.2 * close) * counties));
+            layer(Layer::County, line(2.4, halo, 0.3 * close));
+            layer(Layer::County, line(1.0, ink, (0.11 + 0.2 * close) * counties));
         }
         if roads > 0.0 {
-            layer(Layer::Road, shade(2.6, 0.3 * roads));
-            layer(Layer::Road, Stroke { width: 1.1, color: [0.72, 0.66, 0.56, 0.42 * roads], round: false });
+            layer(Layer::Road, line(2.6, halo, 0.3 * roads));
+            layer(Layer::Road, line(1.1, paint.road, 0.42 * roads));
         }
-        layer(Layer::Coast, white(1.0, 0.2));
-        layer(Layer::State, shade(3.0, 0.32));
-        layer(Layer::State, white(1.1, 0.42));
+        layer(Layer::Coast, line(1.0, ink, 0.2));
+        layer(Layer::State, line(3.0, halo, 0.32));
+        layer(Layer::State, line(1.1, ink, 0.42));
 
         if let Some(shapes) = &self.shapes {
             shapes.draw(pass, &pen, scene.selected);
@@ -317,20 +321,23 @@ impl Engine {
             pass.draw(0..4, range);
         };
         let all = 0..SITES.len() as u32;
-        dots(6.5, [0.03, 0.04, 0.06, 0.8], all.clone());
-        dots(4.0, [0.62, 0.68, 0.78, 0.9], all);
+        dots(6.5, line(0.0, halo, 0.8).color, all.clone());
+        dots(4.0, line(0.0, paint.site, 0.9).color, all);
         if let Some(i) = hovered {
-            dots(9.0, [1.0, 1.0, 1.0, 1.0], i..i + 1);
+            dots(9.0, opaque(paint.current_site), i..i + 1);
         }
         if !scene.national {
-            dots(12.0, [0.03, 0.04, 0.06, 0.85], current..current + 1);
-            dots(8.0, [1.0, 1.0, 1.0, 1.0], current..current + 1);
+            dots(12.0, line(0.0, halo, 0.85).color, current..current + 1);
+            dots(8.0, opaque(paint.current_site), current..current + 1);
         }
         if let Some([x, y]) = scene.here.map(Point::local) {
             let anchor = SITES[0].at.local();
             pen.dot(pass, [x, y], anchor, 19.0, [0.25, 0.56, 1.0, 0.25]);
             pen.dot(pass, [x, y], anchor, 13.0, [1.0, 1.0, 1.0, 1.0]);
             pen.dot(pass, [x, y], anchor, 9.0, [0.16, 0.5, 1.0, 1.0]);
+        }
+        if let Some(ruler) = &self.ruler {
+            ruler.draw(pass, &pen, paint.measure, halo, &self.sites);
         }
     }
 
@@ -369,6 +376,7 @@ impl Engine {
             c: [f.rows as f32, f.gates as f32, f.first_gate_m, f.gate_m],
             d: [(1.0 / (base.scale as f64 * camera.center.per_metre())) as f32, RANGE_M as f32, if scene.unfold { f.interval } else { 0.0 }, (sweep.moment == Moment::Velocity) as u32 as f32],
             e: [per_code, -f.offset * per_code - lo * 255.0 / (hi - lo), east, north],
+            ink: opaque(scene.theme.paint().ink),
             ..base
         };
         pass.set_pipeline(&pipelines.radar);
@@ -457,6 +465,66 @@ impl Shapes {
     }
 }
 
+/// The measurement: a dashed line between its points, and everywhere as far from the first.
+struct Ruler {
+    ends: [[f32; 2]; 2],
+    disc: Buffer,
+    lines: Buffer,
+    /// Segments in the circle, then in the line.
+    circle: u32,
+    dashes: u32,
+}
+
+impl Ruler {
+    /// `scale` is in points per Mercator unit.
+    fn new(device: &Device, from: Point, to: Point, scale: f64) -> Self {
+        const STEPS: usize = 720;
+        const PERIOD: f64 = 9.0;
+        const DASH: f64 = 0.55;
+        const MOST_DASHES: f64 = 2000.0;
+        let (metres, bearing) = distance_bearing(from, to);
+        let center = from.local();
+        // One that comes near the pole would stretch without end on this projection.
+        let fits = metres / EARTH_M < 0.8 * (90.0 - from.lat().abs()).to_radians();
+        let turns = (0..=STEPS).filter(|_| fits && metres > 0.0).map(|i| bearing + i as f64 * 360.0 / STEPS as f64);
+        let rim: Vec<[f32; 2]> = turns.map(|turn| destination(from, metres, turn).local()).collect();
+        let disc: Vec<[[f32; 2]; 3]> = rim.windows(2).map(|w| [center, w[0], w[1]]).collect();
+        let join = |a: [f32; 2], b: [f32; 2]| [a[0], a[1], b[0], b[1]];
+        let mut lines: Vec<[f32; 4]> = rim.windows(2).map(|w| join(w[0], w[1])).collect();
+        let circle = lines.len() as u32;
+        let dashes = ((to.x - from.x).hypot(to.y - from.y) * scale / PERIOD).clamp(1.0, MOST_DASHES);
+        let along = |dash: f64| destination(from, metres * (dash / dashes).min(1.0), bearing).local();
+        lines.extend((0..dashes.ceil() as usize).map(|i| join(along(i as f64), along(i as f64 + DASH))));
+        Self {
+            ends: [center, to.local()],
+            disc: buffer(device, cast_slice(&disc), BufferUsages::VERTEX),
+            dashes: lines.len() as u32 - circle,
+            lines: buffer(device, cast_slice(&lines), BufferUsages::VERTEX),
+            circle,
+        }
+    }
+
+    fn draw(&self, pass: &mut RenderPass<'_>, pen: &Pen<'_>, color: [f32; 3], halo: [f32; 3], sites: &Buffer) {
+        let [r, g, b] = color;
+        pen.fill(pass, [r, g, b, 0.08]);
+        pass.set_vertex_buffer(0, self.disc.slice(..));
+        pass.draw(0..self.circle * 3, 0..1);
+        pass.set_vertex_buffer(0, self.lines.slice(..));
+        for range in [0..self.circle, self.circle..self.circle + self.dashes] {
+            for (width, color) in [(4.0, halo), (1.8, color)] {
+                pen.pick(pass, &Stroke { width, color: opaque(color), round: true });
+                pass.draw(0..4, range.clone());
+            }
+        }
+        pass.set_vertex_buffer(0, sites.slice(..));
+        let anchor = SITES[0].at.local();
+        for end in self.ends {
+            pen.dot(pass, end, anchor, 15.0, opaque(halo));
+            pen.dot(pass, end, anchor, 11.0, opaque(color));
+        }
+    }
+}
+
 /// A buffer holding `bytes`; an empty one still gets some room, since the GPU needs it.
 fn buffer(device: &Device, bytes: &[u8], usage: BufferUsages) -> Buffer {
     let contents = if bytes.is_empty() { &[0; SEGMENT as usize] } else { bytes };
@@ -480,6 +548,7 @@ struct Scene<'a> {
     here: Option<Point>,
     opacity: f32,
     smooth: bool,
+    theme: Theme,
     /// Pixels per point.
     density: f32,
 }
@@ -508,6 +577,7 @@ impl Compositor<State> for Map {
             if state.is_playing() { m.half.clone() } else { detail(m, scale).clone() }
         });
         engine.prepare(f.device, f.queue, state.sweep(), grid.as_ref(), &state.warnings);
+        engine.ruler = state.measured().map(|(from, to)| Ruler::new(f.device, from, to, state.camera.scale()));
         f.prepare_ui();
         let (device, clear, state) = (f.device, f.rt.clear_color(), &f.rt.state);
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
@@ -531,6 +601,7 @@ impl Compositor<State> for Map {
                 here: state.here,
                 opacity: state.radar_opacity() * (1.0 - fade),
                 smooth: state.smooth,
+                theme: state.theme,
                 density: site.scale,
             };
             let base = View {

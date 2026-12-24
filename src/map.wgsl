@@ -14,6 +14,8 @@ struct View {
     c: vec4<f32>,
     d: vec4<f32>,
     e: vec4<f32>,
+    // The range ring's colour.
+    ink: vec4<f32>,
 }
 var<immediate> view: View;
 
@@ -186,7 +188,7 @@ fn radar_fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     }
     c *= view.a.x;
     let ring = 0.13 * clamp(1.0 - abs(range - view.d.y) / per_px, 0.0, 1.0);
-    c = c * (1.0 - ring) + vec4<f32>(ring);
+    c = c * (1.0 - ring) + vec4<f32>(view.ink.rgb, 1.0) * ring;
     if c.a < 0.002 { discard; }
     return output(vec4<f32>(c.rgb / c.a, c.a));
 }

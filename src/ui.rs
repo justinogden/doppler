@@ -6,6 +6,7 @@ use rune::{Anim, Color, Cursor, Cx, El, LineCap, ScrollSpec, Shape, Transition, 
 use crate::alerts::{Kind, Warning};
 use crate::geo::{self, PLACES, RANGE_M, Site};
 use crate::palette::{Moment, Product};
+use crate::theme::Theme;
 use crate::{History, Link, Motion, State, gpu};
 
 const TITLE: TextStyle = TextStyle::new(13.5, 600.0);
@@ -24,34 +25,13 @@ const DOCK_H: f32 = 76.0;
 const DOCK_PAD: f32 = 8.0;
 const LEGEND_W: f32 = 190.0;
 
-fn ink() -> Color {
-    Color::srgb(0xf1f4f9)
-}
-
-fn soft() -> Color {
-    Color::srgb(0x98a2b3)
-}
-
-fn amber() -> Color {
-    Color::srgb(0xff9f45)
-}
-
-fn white(alpha: f32) -> Color {
-    Color::srgb(0xffffff).alpha(alpha)
-}
-
 fn rgb([r, g, b]: [u8; 3]) -> Color {
     Color::srgb((r as u32) << 16 | (g as u32) << 8 | b as u32)
 }
 
 /// The surface every control sits on.
-fn glass(content: El) -> El {
-    content
-        .fill(Color::srgb(0x12161d).alpha(0.78))
-        .backdrop_blur(22.0)
-        .border(1.0, white(0.08))
-        .radius(13.0)
-        .shadow(8.0, 28.0, Color::srgb(0x000000).alpha(0.38))
+fn glass(t: Theme, content: El) -> El {
+    content.fill(t.surface().alpha(0.78)).backdrop_blur(22.0).border(1.0, t.tint(0.08)).radius(13.0).shadow(8.0, 28.0, t.shadow())
 }
 
 /// Keeps drags, scrolls and hovers on a surface from reaching the map under it.
@@ -64,13 +44,14 @@ fn dot(size: f32, color: Color) -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let mut root = el().w_full().h_full().fill(Color::srgb(0x0b0e14)).child(map(s)).child(labels(s));
+    let t = s.theme;
+    let mut root = el().w_full().h_full().fill(t.water()).child(map(s)).child(labels(s)).child(measure_pill(s));
     root = root.child(top_bar(s, cx)).child(dock(s));
     if s.list_open {
         root = root.child(warning_panel(s));
     }
     if let Some(notice) = s.notice() {
-        root = root.child(notice_pill(notice));
+        root = root.child(notice_pill(t, notice));
     }
     if s.picker.is_some() {
         root = root.child(picker(s, cx));
@@ -81,14 +62,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 // ---- the map
 
 fn map(s: &State) -> El {
-    let over_target = s.hovered_site.is_some();
+    let cursor = match (s.measuring_cursor(), s.hovered_site) {
+        (Some(cursor), _) => cursor,
+        (None, Some(_)) => Cursor::Pointer,
+        (None, None) => Cursor::Default,
+    };
     effect(gpu::MAP)
         .key("map")
         .label("Radar map")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .cursor(if over_target { Cursor::Pointer } else { Cursor::Default })
+        .cursor(cursor)
         .on_layout(State::on_resize)
         .on_drag(State::on_drag)
         .on_wheel(State::on_wheel)
@@ -103,6 +88,7 @@ fn map(s: &State) -> El {
 
 /// City names, largest first, each placed only where it clears the ones before it.
 fn labels(s: &State) -> El {
+    let t = s.theme;
     const MOST: usize = 42;
     let mut layer = el().key("labels").absolute(0.0, 0.0).w_full().h_full().inert();
     let mut taken: Vec<[f32; 4]> = Vec::with_capacity(MOST);
@@ -111,7 +97,7 @@ fn labels(s: &State) -> El {
             .key(key)
             .font(TextStyle::new(size, 550.0).tracking(0.1))
             .color(color)
-            .text_stroke(1.6, Color::srgb(0x0a0d12).alpha(0.72))
+            .text_stroke(1.6, t.name_halo())
             .absolute(at[0].round(), at[1].round())
             .frame_motion(Anim::INSTANT)
             .transition(Transition::none())
@@ -120,7 +106,14 @@ fn labels(s: &State) -> El {
         let [x, y] = s.camera.project(site.at, s.size);
         let name = format!("{}  {}", site.id, site.name);
         taken.push([x, y - 10.0, x + 20.0 + name.len() as f32 * 7.0, y + 10.0]);
-        layer = layer.child(label([x + 11.0, y - 8.5], 12.5, &name, white(1.0), "hovered-site".into()));
+        layer = layer.child(label([x + 11.0, y - 8.5], 12.5, &name, t.ink(), "hovered-site".into()));
+    }
+    // Names keep out from behind the top bar, where only pieces of them would show.
+    taken.push([0.0, 0.0, 520.0, 44.0]);
+    // Names keep off the ends of a measurement.
+    for end in s.measured().into_iter().flat_map(|(from, to)| [from, to]) {
+        let [x, y] = s.camera.project(end, s.size);
+        taken.push([x - 9.0, y - 9.0, x + 9.0, y + 9.0]);
     }
     // Smaller towns earn a name as the map gets closer.
     let least = (2.6e6 / ((s.camera.zoom - 12.6) * 1.9).exp2()) as u32;
@@ -140,13 +133,51 @@ fn labels(s: &State) -> El {
             continue;
         }
         taken.push(rect);
-        let color = if place.population >= 200_000 { white(0.92) } else { white(0.72) };
+        let color = if place.population >= 200_000 { t.ink().alpha(0.94) } else { t.ink().alpha(0.76) };
         layer = layer.child(label([x - half, y - size * 0.68], size, place.name, color, format!("place-{i}")));
         if taken.len() == MOST {
             break;
         }
     }
     layer
+}
+
+/// How far apart the measured points are, beside the second one and clear of the line.
+fn measure_pill(s: &State) -> El {
+    const W: f32 = 220.0;
+    const H: f32 = 44.0;
+    const CLEAR: f32 = 14.0;
+    let (t, layer) = (s.theme, el().key("measured").inert());
+    let Some((from, to)) = s.measured() else { return layer };
+    let ([_, from_y], [x, y]) = (s.camera.project(from, s.size), s.camera.project(to, s.size));
+    let (metres, bearing) = geo::distance_bearing(from, to);
+    if metres < 1.0 || !(0.0..s.size[0]).contains(&x) || !(0.0..s.size[1]).contains(&y) {
+        return layer;
+    }
+    let mut detail = format!("{} {:.0}\u{b0}", geo::compass(bearing), bearing.round() % 360.0);
+    if let Some(feet) = beam_feet(s, to) {
+        detail += &format!(" \u{b7} Beam {} ft", round_feet(feet));
+    }
+    let top = if y >= from_y { y + CLEAR } else { y - CLEAR - H };
+    let top = top.clamp(56.0, (s.size[1] - DOCK_H - 2.0 * MARGIN - H).max(56.0));
+    let left = (x - W / 2.0).clamp(0.0, (s.size[0] - W).max(0.0));
+    let words = col()
+        .role("status")
+        .h(H)
+        .px(12.0)
+        .items_center()
+        .justify_center()
+        .child(text(miles(metres)).font(VALUE).color(t.ink()))
+        .child(text(detail).font(SMALL).color(t.soft()));
+    let place = row().w(W).justify_center().child(glass(t, words).radius(12.0));
+    layer.absolute(left.round(), top.round()).frame_motion(Anim::INSTANT).child(place)
+}
+
+fn miles(metres: f64) -> String {
+    match metres / 1609.344 {
+        near @ ..10.0 => format!("{near:.1} mi"),
+        far => format!("{} mi", thousands(far.round() as i64)),
+    }
 }
 
 // ---- the top bar
@@ -170,16 +201,19 @@ fn top_bar(s: &State, cx: &mut Cx<State>) -> El {
         .child(site_button(s))
         .child(locate_button(s))
         .child(national_button(s))
+        .child(measure_button(s))
+        .child(theme_button(s))
         .child(spacer())
         .child(warning_button(s))
 }
 
 fn site_button(s: &State) -> El {
+    let t = s.theme;
     let (color, status) = match (s.shown_link(), s.age()) {
         (Link::Connecting, _) => (Color::srgb(0x7c8698), "Connecting".to_owned()),
-        (Link::Offline, _) => (amber(), "No signal".to_owned()),
-        (Link::Live, Some(age)) if s.is_live() => (Color::srgb(0x3ddc84), ago(age)),
-        (Link::Live, age) => (amber(), age.map_or_else(|| "No echoes yet".to_owned(), ago)),
+        (Link::Offline, _) => (t.amber(), "No signal".to_owned()),
+        (Link::Live, Some(age)) if s.is_live() => (t.live(), ago(age)),
+        (Link::Live, age) => (t.amber(), age.map_or_else(|| "No echoes yet".to_owned(), ago)),
     };
     let (name, detail) = if s.national { ("United States", "All radars") } else { (s.site.name, s.site.id) };
     let button = row()
@@ -191,65 +225,76 @@ fn site_button(s: &State) -> El {
         .gap(9.0)
         .items_center()
         .child(dot(7.0, color))
-        .child(text(name).font(TITLE).color(ink()))
-        .child(text(detail).font(SMALL).color(soft()))
-        .child(el().w(1.0).h(13.0).fill(white(0.12)))
-        .child(text(status).font(SMALL).color(soft()))
-        .child(chevron())
-        .hover(white(0.05))
-        .press(white(0.09))
+        .child(text(name).font(TITLE).color(t.ink()))
+        .child(text(detail).font(SMALL).color(t.soft()))
+        .child(el().w(1.0).h(13.0).fill(t.tint(0.12)))
+        .child(text(status).font(SMALL).color(t.soft()))
+        .child(chevron(t))
+        .hover(t.tint(0.05))
+        .press(t.tint(0.09))
         .focusable(true)
         .on_press(|s: &mut State, tx: &mut Tx| if s.picker.is_some() { s.picker = None } else { s.open_picker(tx) });
-    glass(button).radius(17.0)
+    glass(t, button).radius(17.0)
 }
 
 fn locate_button(s: &State) -> El {
-    let color = if s.here.is_some() { Color::srgb(0x5b9dff) } else { ink() };
-    let arrow = Shape::new().fill(vec![[12.2, 0.8], [7.6, 12.4], [6.0, 7.0], [0.6, 5.4]], if s.locating { soft() } else { color });
-    let button = row()
-        .key("locate")
-        .role("button")
-        .label(if s.locating { "Finding your location" } else { "Go to my location" })
-        .help("Go to my location")
-        .size(34.0, 34.0)
-        .items_center()
-        .justify_center()
-        .hover(white(0.05))
-        .press(white(0.09))
-        .focusable(true)
-        .on_press(State::locate)
-        .child(canvas(arrow).size(13.0, 13.0));
-    glass(button).radius(17.0)
+    let t = s.theme;
+    let color = if s.here.is_some() { t.accent() } else { t.ink() };
+    let arrow = Shape::new().fill(vec![[12.7, 1.3], [8.1, 12.9], [6.5, 7.5], [1.1, 5.9]], if s.locating { t.soft() } else { color });
+    round_button(t, "locate", if s.locating { "Finding your location" } else { "Go to my location" }, arrow, |s, _| s.locate())
 }
 
 /// A globe: out to the whole country, and back.
 fn national_button(s: &State) -> El {
-    let color = if s.national { Color::srgb(0x5b9dff) } else { ink() };
     let globe = "M7 1A6 6 0 1 1 7 13A6 6 0 1 1 7 1ZM7 1A2.7 6 0 1 1 7 13A2.7 6 0 1 1 7 1ZM1 7H13";
     let name = if s.national { "Back to the radar" } else { "Show the whole country" };
+    round_button(s.theme, "national", name, icon(s.theme, globe, s.national), |s, _| s.toggle_national())
+}
+
+/// Two points and the line between them.
+fn measure_button(s: &State) -> El {
+    let on = s.measure.is_some();
+    let points = "M2.9 9.3A1.8 1.8 0 1 1 2.9 12.9A1.8 1.8 0 1 1 2.9 9.3ZM11.1 1.1A1.8 1.8 0 1 1 11.1 4.7A1.8 1.8 0 1 1 11.1 1.1ZM4.6 9.4L9.4 4.6";
+    round_button(s.theme, "measure", if on { "Stop measuring" } else { "Measure a distance" }, icon(s.theme, points, on), |s, _| s.toggle_measure())
+}
+
+/// A sun or a moon: the look a press changes to.
+fn theme_button(s: &State) -> El {
+    let (name, path) = match s.theme {
+        Theme::Dark => ("Use the light map", "M7 4.4A2.6 2.6 0 1 1 7 9.6A2.6 2.6 0 1 1 7 4.4ZM7 0.8V1.9M7 12.1V13.2M0.8 7H1.9M12.1 7H13.2M2.6 2.6L3.4 3.4M10.6 10.6L11.4 11.4M2.6 11.4L3.4 10.6M10.6 3.4L11.4 2.6"),
+        Theme::Light => ("Use the dark map", "M12.2 8.6A5.6 5.6 0 1 1 5.4 1.8A4.4 4.4 0 0 0 12.2 8.6Z"),
+    };
+    round_button(s.theme, "theme", name, icon(s.theme, path, false), State::toggle_theme)
+}
+
+fn icon(t: Theme, path: &str, on: bool) -> Shape {
+    Shape::new().stroke_svg(path, 1.2, LineCap::Round, if on { t.accent() } else { t.ink() })
+}
+
+fn round_button(t: Theme, key: &'static str, name: &'static str, icon: Shape, press: fn(&mut State, &mut Tx)) -> El {
     let button = row()
-        .key("national")
+        .key(key)
         .role("button")
         .label(name)
         .help(name)
         .size(34.0, 34.0)
         .items_center()
         .justify_center()
-        .hover(white(0.05))
-        .press(white(0.09))
+        .hover(t.tint(0.05))
+        .press(t.tint(0.09))
         .focusable(true)
-        .on_press(State::toggle_national)
-        .child(canvas(Shape::new().stroke_svg(globe, 1.2, LineCap::Round, color)).size(14.0, 14.0));
-    glass(button).radius(17.0)
+        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
+        .child(canvas(icon).size(14.0, 14.0));
+    glass(t, button).radius(17.0)
 }
 
-fn notice_pill(notice: &'static str) -> El {
-    let pill = glass(row().role("status").px(15.0).h(34.0).items_center().child(text(notice).font(BODY).color(ink()))).radius(17.0);
+fn notice_pill(t: Theme, notice: &'static str) -> El {
+    let pill = glass(t, row().role("status").px(15.0).h(34.0).items_center().child(text(notice).font(BODY).color(t.ink()))).radius(17.0);
     row().key("notice").absolute(0.0, 58.0).w_full().justify_center().inert().child(pill)
 }
 
-fn chevron() -> El {
-    canvas(Shape::new().stroke(vec![[1.5, 3.0], [4.5, 6.0], [7.5, 3.0]], 1.4, soft())).size(9.0, 9.0)
+fn chevron(t: Theme) -> El {
+    canvas(Shape::new().stroke(vec![[1.5, 3.0], [4.5, 6.0], [7.5, 3.0]], 1.4, t.soft())).size(9.0, 9.0)
 }
 
 fn ago(seconds: i64) -> String {
@@ -261,6 +306,7 @@ fn ago(seconds: i64) -> String {
 }
 
 fn warning_button(s: &State) -> El {
+    let t = s.theme;
     let mut button = row()
         .key("warnings")
         .role("button")
@@ -268,15 +314,15 @@ fn warning_button(s: &State) -> El {
         .px(13.0)
         .gap(11.0)
         .items_center()
-        .hover(white(0.05))
-        .press(white(0.09))
+        .hover(t.tint(0.05))
+        .press(t.tint(0.09))
         .focusable(true)
         .on_press(|s: &mut State| s.list_open = !s.list_open);
     let kinds = [Kind::Tornado, Kind::Severe];
     let counts = kinds.map(|kind| s.warnings.iter().filter(|w| w.kind == kind).count());
     for (kind, count) in kinds.into_iter().zip(counts).filter(|(_, n)| *n > 0) {
         button = button.child(
-            row().gap(6.0).items_center().child(dot(7.0, rgb(kind.color()))).child(text(count.to_string()).font(STRONG).color(ink())),
+            row().gap(6.0).items_center().child(dot(7.0, rgb(kind.color()))).child(text(count.to_string()).font(STRONG).color(t.ink())),
         );
     }
     let label = match (s.warnings_link, s.warnings.is_empty()) {
@@ -286,56 +332,57 @@ fn warning_button(s: &State) -> El {
         (Link::Live, true) => "No warnings",
         (Link::Live, false) => "Warnings",
     };
-    let color = if s.warnings_link == Link::Offline { amber() } else { soft() };
+    let color = if s.warnings_link == Link::Offline { t.amber() } else { t.soft() };
     let [tornado, severe] = counts;
     let spoken = format!("{label}: {tornado} tornado, {severe} severe thunderstorm");
-    glass(button.label(spoken).child(text(label).font(BODY).color(color))).radius(17.0)
+    glass(t, button.label(spoken).child(text(label).font(BODY).color(color))).radius(17.0)
 }
 
 // ---- warnings
 
 fn warning_panel(s: &State) -> El {
+    let t = s.theme;
     let mut list = col().key("list").w_full().shrink().min_h(0.0).padding(6.0).gap(1.0).scroll(ScrollSpec::default());
     // Never let a lost connection read as an all-clear.
     let note = match (s.warnings_link, s.warnings.is_empty()) {
-        (Link::Connecting, _) => Some(("Loading warnings", soft())),
-        (Link::Offline, _) => Some(("Can\u{2019}t reach the National Weather Service. Trying again.", amber())),
-        (Link::Live, true) => Some(("No tornado or severe thunderstorm warnings", soft())),
+        (Link::Connecting, _) => Some(("Loading warnings", t.soft())),
+        (Link::Offline, _) => Some(("Can\u{2019}t reach the National Weather Service. Trying again.", t.amber())),
+        (Link::Live, true) => Some(("No tornado or severe thunderstorm warnings", t.soft())),
         (Link::Live, false) => None,
     };
     if let Some((note, color)) = note {
         list = list.child(text(note).font(BODY).color(color).wrap().w_full().padding(11.0));
     }
     for warning in s.warnings.iter() {
-        list = list.child(warning_row(warning, Some(&warning.key) == s.selected.as_ref()));
+        list = list.child(warning_row(t, warning, Some(&warning.key) == s.selected.as_ref()));
     }
-    let panel = solid(glass(col().child(list))).key("warning-panel").w(PANEL_W).max_h(s.size[1] - 52.0 - DOCK_H - 2.0 * MARGIN).clip_rounded(13.0);
+    let panel = solid(glass(t, col().child(list))).key("warning-panel").w(PANEL_W).max_h(s.size[1] - 52.0 - DOCK_H - 2.0 * MARGIN).clip_rounded(13.0);
     el().key("warning-place").absolute((s.size[0] - PANEL_W - MARGIN).max(0.0), 52.0).frame_motion(Anim::INSTANT).child(panel)
 }
 
-fn warning_row(w: &Warning, open: bool) -> El {
+fn warning_row(t: Theme, w: &Warning, open: bool) -> El {
     let key = w.key.clone();
     let color = rgb(w.kind.color());
     let head = row()
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(text(w.event.clone()).font(STRONG).color(ink()).grow(1.0).truncate())
-        .child(text(remaining(w)).font(SMALL).color(soft()));
+        .child(text(w.event.clone()).font(STRONG).color(t.ink()).grow(1.0).truncate())
+        .child(text(remaining(w)).font(SMALL).color(t.soft()));
     let mut body = col().grow(1.0).shrink().min_w(0.0).gap(3.0).child(head);
-    let areas = text(w.areas.clone()).font(SMALL).color(soft()).w_full();
+    let areas = text(w.areas.clone()).font(SMALL).color(t.soft()).w_full();
     body = body.child(if open { areas.wrap() } else { areas.truncate() });
     if open {
         if !w.tags.is_empty() {
             let mut tags = row().pt(6.0).gap(5.0).flex_wrap();
             for tag in &w.tags {
-                tags = tags.child(text(tag.clone()).font(SMALL).color(color).px(7.0).py(2.5).radius(6.0).fill(color.alpha(0.13)));
+                tags = tags.child(text(tag.clone()).font(SMALL).color(if t == Theme::Light { t.ink() } else { color }).px(7.0).py(2.5).radius(6.0).fill(color.alpha(if t == Theme::Light { 0.24 } else { 0.13 })));
             }
             body = body.child(tags);
         }
         body = body
-            .child(text(w.body.clone()).font(TextStyle::new(12.0, 420.0).lh(18.0)).color(Color::srgb(0xc6cdd8)).wrap().w_full().pt(7.0))
-            .child(text(w.office.clone()).font(SMALL).color(soft()).pt(6.0));
+            .child(text(w.body.clone()).font(TextStyle::new(12.0, 420.0).lh(18.0)).color(t.prose()).wrap().w_full().pt(7.0))
+            .child(text(w.office.clone()).font(SMALL).color(t.soft()).pt(6.0));
     }
     row()
         .key(format!("warning-{}", w.key))
@@ -346,8 +393,8 @@ fn warning_row(w: &Warning, open: bool) -> El {
         .py(9.0)
         .gap(10.0)
         .radius(9.0)
-        .fill(white(if open { 0.06 } else { 0.0 }))
-        .hover(white(0.05))
+        .fill(t.tint(if open { 0.06 } else { 0.0 }))
+        .hover(t.tint(0.05))
         .focusable(true)
         .on_press(move |s: &mut State| if s.selected.as_ref() == Some(&key) { s.selected = None } else { s.select(&key) })
         .child(el().w(3.0).radius(1.5).fill(color))
@@ -371,8 +418,9 @@ fn remaining(w: &Warning) -> String {
 // ---- the dock
 
 fn dock(s: &State) -> El {
+    let t = s.theme;
     let controls = row().w_full().h(34.0).items_center().child(products(s)).child(spacer()).child(legend(s)).child(spacer()).child(readout(s)).child(
-        switch("smooth", "Smooth", "Smooth radar bins", s.smooth, |s| s.smooth = !s.smooth),
+        switch(t, "smooth", "Smooth", "Smooth radar bins", s.smooth, |s| s.smooth = !s.smooth),
     );
     let bar = col().key("dock").w(DOCK_W).h(DOCK_H).px(DOCK_PAD).pt(6.0).gap(3.0).child(timeline(s)).child(controls);
     row()
@@ -381,10 +429,10 @@ fn dock(s: &State) -> El {
         .frame_motion(Anim::INSTANT)
         .w_full()
         .justify_center()
-        .child(solid(glass(bar).radius(14.0)).key("dock-surface").on_wheel(|_: &mut State, _, _| true))
+        .child(solid(glass(t, bar).radius(14.0)).key("dock-surface").on_wheel(|_: &mut State, _, _| true))
 }
 
-fn switch(key: &'static str, name: &'static str, label: &'static str, on: bool, flip: fn(&mut State)) -> El {
+fn switch(t: Theme, key: &'static str, name: &'static str, label: &'static str, on: bool, flip: fn(&mut State)) -> El {
     row()
         .key(key)
         .role("switch")
@@ -394,15 +442,16 @@ fn switch(key: &'static str, name: &'static str, label: &'static str, on: bool, 
         .px(8.0)
         .items_center()
         .radius(7.0)
-        .fill(white(if on { 0.09 } else { 0.0 }))
-        .hover(white(0.04))
+        .fill(t.tint(if on { 0.09 } else { 0.0 }))
+        .hover(t.tint(0.04))
         .focusable(true)
         .on_press(move |s: &mut State| flip(s))
-        .child(text(name).font(CONTROL).color(if on { ink() } else { soft() }))
+        .child(text(name).font(CONTROL).color(if on { t.ink() } else { t.soft() }))
 }
 
 /// Play, the past hour, the time on show, and one radar's tilt.
 fn timeline(s: &State) -> El {
+    let t = s.theme;
     const PLAY_W: f32 = 28.0;
     const TIME_W: f32 = 144.0;
     const TILT_W: f32 = 92.0;
@@ -421,14 +470,15 @@ fn timeline(s: &State) -> El {
         .child(scrubber(s, track))
         .child(shown_time(s).w(TIME_W));
     if velocity {
-        bar = bar.child(switch("unfold", "Dealias", "Correct velocities past the radar's limit", s.unfold, |s| s.unfold = !s.unfold).w(UNFOLD_W));
+        bar = bar.child(switch(t, "unfold", "Dealias", "Correct velocities past the radar's limit", s.unfold, |s| s.unfold = !s.unfold).w(UNFOLD_W));
     }
     if s.national { bar } else { bar.child(tilt_stepper(s).w(TILT_W)) }
 }
 
 fn play_button(s: &State) -> El {
+    let t = s.theme;
     let ready = s.times().len() > 1;
-    let color = if ready { ink() } else { soft().alpha(0.5) };
+    let color = if ready { t.ink() } else { t.soft().alpha(0.5) };
     let icon = if s.is_playing() {
         Shape::new().rounded_rect([1.5, 1.0, 3.2, 10.0], 1.0, color).rounded_rect([7.3, 1.0, 3.2, 10.0], 1.0, color)
     } else {
@@ -443,8 +493,8 @@ fn play_button(s: &State) -> El {
         .items_center()
         .justify_center()
         .radius(8.0)
-        .hover(white(0.06))
-        .press(white(0.1))
+        .hover(t.tint(0.06))
+        .press(t.tint(0.1))
         .focusable(true)
         .on_press(|s: &mut State, tx: &mut Tx| s.toggle_play(tx))
         .child(canvas(icon).size(12.0, 12.0))
@@ -452,6 +502,7 @@ fn play_button(s: &State) -> El {
 
 /// The past hour, with a mark for each frame. It fills in from the right as they load.
 fn scrubber(s: &State, width: f32) -> El {
+    let t = s.theme;
     const INSET: f32 = 7.0;
     let span = width - 2.0 * INSET;
     let place = |along: f32| INSET + along.clamp(0.0, 1.0) * span;
@@ -473,35 +524,36 @@ fn scrubber(s: &State, width: f32) -> El {
             s.scrub((d.x - INSET) / (d.w - 2.0 * INSET));
         });
     let note = match s.history() {
-        History::Failed => Some(("Past scans unavailable. Trying again.", amber())),
-        History::Loading => Some(("Loading the past hour", soft())),
+        History::Failed => Some(("Past scans unavailable. Trying again.", t.amber())),
+        History::Loading => Some(("Loading the past hour", t.soft())),
         History::Complete => None,
     };
     track = match note.filter(|_| count < 2) {
         Some((note, color)) => track.child(text(note).font(SMALL).color(color).absolute(INSET, 6.5).inert()),
-        None => track.child(el().absolute(INSET, 12.5).w(span).h(3.0).radius(1.5).fill(white(0.09)).inert()),
+        None => track.child(el().absolute(INSET, 12.5).w(span).h(3.0).radius(1.5).fill(t.tint(0.09)).inert()),
     };
     for ms in times {
         let x = place(s.along(ms));
         let mark = el().key(format!("mark-{ms}")).absolute(x - 1.0, 10.0).w(2.0).h(8.0).radius(1.0);
-        track = track.child(mark.fill(white(0.38)).frame_motion(Anim::INSTANT).inert());
+        track = track.child(mark.fill(t.tint(0.38)).frame_motion(Anim::INSTANT).inert());
     }
     if count > 0 {
-        let knob = el().key("knob").absolute(place(shown) - 5.5, 8.5).size(11.0, 11.0).radius(5.5).fill(ink());
-        track = track.child(knob.outline(2.0, 0.0, Color::srgb(0x12161d)).frame_motion(Anim::INSTANT).inert());
+        let knob = el().key("knob").absolute(place(shown) - 5.5, 8.5).size(11.0, 11.0).radius(5.5).fill(t.ink());
+        track = track.child(knob.outline(2.0, 0.0, t.surface()).frame_motion(Anim::INSTANT).inert());
     }
     track
 }
 
 /// When the frame on show began. Press it to return to the newest.
 fn shown_time(s: &State) -> El {
+    let t = s.theme;
     let Some(ms) = s.shown_ms() else { return el() };
     let time = jiff::Timestamp::from_millisecond(ms).unwrap_or_default();
     let clock = time.to_zoned(jiff::tz::TimeZone::system()).strftime("%-I:%M %p").to_string();
     let (color, note) = match (s.at_newest(), s.is_live()) {
-        (true, true) => (Color::srgb(0x3ddc84), "Live".to_owned()),
-        (true, false) => (amber(), "Latest".to_owned()),
-        (false, _) => (amber(), ago((jiff::Timestamp::now().as_second() - time.as_second()).max(0))),
+        (true, true) => (t.live(), "Live".to_owned()),
+        (true, false) => (t.amber(), "Latest".to_owned()),
+        (false, _) => (t.amber(), ago((jiff::Timestamp::now().as_second() - time.as_second()).max(0))),
     };
     row()
         .key("time")
@@ -512,18 +564,19 @@ fn shown_time(s: &State) -> El {
         .gap(8.0)
         .items_center()
         .radius(8.0)
-        .hover(white(if s.at_newest() { 0.0 } else { 0.05 }))
+        .hover(t.tint(if s.at_newest() { 0.0 } else { 0.05 }))
         .focusable(true)
         .on_press(State::show_newest)
-        .child(text(clock).font(CLOCK).color(ink()))
+        .child(text(clock).font(CLOCK).color(t.ink()))
         .child(text(note).font(SMALL).color(color))
 }
 
 fn tilt_stepper(s: &State) -> El {
+    let t = s.theme;
     let index = s.tilt_index();
     let (up, down) = (index.is_some_and(|i| i + 1 < s.tilts.len()), index.is_some_and(|i| i > 0));
     let arrow = |key: &'static str, label: &'static str, on: bool, points: Vec<[f32; 2]>, by: i32| {
-        let color = if on { ink() } else { soft().alpha(0.35) };
+        let color = if on { t.ink() } else { t.soft().alpha(0.35) };
         row()
             .key(key)
             .role("button")
@@ -533,7 +586,7 @@ fn tilt_stepper(s: &State) -> El {
             .items_center()
             .justify_center()
             .radius(6.5)
-            .hover(white(if on { 0.07 } else { 0.0 }))
+            .hover(t.tint(if on { 0.07 } else { 0.0 }))
             .focusable(true)
             .on_press(move |s: &mut State| s.step_tilt(by))
             .child(canvas(Shape::new().stroke(points, 1.6, color)).size(10.0, 10.0))
@@ -546,14 +599,15 @@ fn tilt_stepper(s: &State) -> El {
         .px(2.0)
         .items_center()
         .radius(7.0)
-        .fill(white(0.05))
+        .fill(t.tint(0.05))
         .child(arrow("tilt-down", "Lower tilt", down, vec![[1.5, 3.5], [5.0, 7.0], [8.5, 3.5]], -1))
-        .child(row().grow(1.0).justify_center().child(text(format!("{:.1}\u{b0}", s.tilt)).font(CLOCK).color(ink())))
+        .child(row().grow(1.0).justify_center().child(text(format!("{:.1}\u{b0}", s.tilt)).font(CLOCK).color(t.ink())))
         .child(arrow("tilt-up", "Higher tilt", up, vec![[1.5, 6.5], [5.0, 3.0], [8.5, 6.5]], 1))
 }
 
 fn products(s: &State) -> El {
-    let mut group = row().key("products").role("radiogroup").label("Product").padding(2.5).radius(8.0).fill(white(0.05));
+    let t = s.theme;
+    let mut group = row().key("products").role("radiogroup").label("Product").padding(2.5).radius(8.0).fill(t.tint(0.05));
     for product in Product::ALL {
         let on = s.shown_product() == product;
         group = group.child(
@@ -566,17 +620,18 @@ fn products(s: &State) -> El {
                 .px(8.0)
                 .items_center()
                 .radius(6.0)
-                .fill(white(if on { 0.13 } else { 0.0 }))
-                .hover(white(if on { 0.0 } else { 0.04 }))
+                .fill(if on { t.chosen() } else { t.tint(0.0) })
+                .hover(t.tint(if on { 0.0 } else { 0.04 }))
                 .focusable(true)
                 .on_press(move |s: &mut State| s.choose(product))
-                .child(text(product.name()).font(CONTROL).color(if on { ink() } else { soft() })),
+                .child(text(product.name()).font(CONTROL).color(if on { t.ink() } else { t.soft() })),
         );
     }
     group
 }
 
 fn legend(s: &State) -> El {
+    let t = s.theme;
     const STEPS: usize = 84;
     let product = s.shown_product();
     let (lo, hi) = product.range();
@@ -594,7 +649,7 @@ fn legend(s: &State) -> El {
                 .absolute(place(*tick) - 15.0, 20.0)
                 .w(30.0)
                 .justify_center()
-                .child(text(tick.to_string()).font(TICK).color(soft())),
+                .child(text(tick.to_string()).font(TICK).color(t.soft())),
         );
     }
     let value = match s.national {
@@ -602,7 +657,7 @@ fn legend(s: &State) -> El {
         false => probe(s).and_then(|p| p.value),
     };
     if let Some(value) = value {
-        let marker = el().w(3.0).h(16.0).radius(1.5).fill(ink()).outline(1.5, 0.0, Color::srgb(0x0d1117));
+        let marker = el().w(3.0).h(16.0).radius(1.5).fill(t.ink()).outline(1.5, 0.0, t.surface());
         scale = scale.child(marker.key("marker").absolute(place(value) - 1.5, 5.0).frame_motion(Anim::INSTANT));
     }
     scale
@@ -617,13 +672,20 @@ struct Probe {
 }
 
 fn probe(s: &State) -> Option<Probe> {
-    let (metres, bearing) = geo::distance_bearing(s.site.at, s.camera.unproject(s.pointer?, s.size));
+    let at = s.camera.unproject(s.pointer?, s.size);
+    let (metres, bearing) = geo::distance_bearing(s.site.at, at);
     let sweep = s.sweep().filter(|_| metres < RANGE_M)?;
     let [east, north] = s.motion_removed();
     let storm = (east as f64 * bearing.to_radians().sin() + north as f64 * bearing.to_radians().cos()) as f32;
     let value = sweep.sample(metres, bearing, s.unfold).map(|v| (v - storm) * s.product.per_unit());
-    let feet = (sweep.beam_height_m(metres) + s.site.elevation_m as f64) * 3.280_84;
-    Some(Probe { value, miles: metres / 1609.344, bearing, feet })
+    Some(Probe { value, miles: metres / 1609.344, bearing, feet: beam_feet(s, at)? })
+}
+
+/// How high above sea level the beam on show passes over a place, if it reaches there.
+fn beam_feet(s: &State, at: geo::Point) -> Option<f64> {
+    let metres = geo::distance_bearing(s.site.at, at).0;
+    let sweep = s.sweep().filter(|_| !s.national && metres < RANGE_M)?;
+    Some((sweep.beam_height_m(metres) + s.site.elevation_m as f64) * 3.280_84)
 }
 
 /// The national reflectivity under the pointer, and the nearest city.
@@ -636,6 +698,7 @@ fn national_probe(s: &State) -> Option<(Option<f32>, &'static str)> {
 }
 
 fn readout(s: &State) -> El {
+    let t = s.theme;
     let echo = |v: Option<f32>| v.map_or_else(|| "No echo".to_owned(), |v| s.shown_product().format(v));
     let (value, detail) = match (probe(s), s.sweep()) {
         _ if s.national => match (national_probe(s), s.mosaic()) {
@@ -645,7 +708,7 @@ fn readout(s: &State) -> El {
         },
         (Some(p), _) => (
             echo(p.value),
-            format!("{:.0} mi {} \u{b7} {} ft", p.miles, geo::compass(p.bearing), thousands((p.feet / 100.0).round() as i64 * 100)),
+            format!("{:.0} mi {} \u{b7} {} ft", p.miles, geo::compass(p.bearing), round_feet(p.feet)),
         ),
         (None, Some(_)) => (s.product.unit().to_owned(), about(s)),
         (None, None) => ("\u{2013}".to_owned(), "Waiting for radar".to_owned()),
@@ -654,8 +717,8 @@ fn readout(s: &State) -> El {
         .key("readout")
         .w(128.0)
         .gap(1.0)
-        .child(text(value).font(VALUE).color(ink()))
-        .child(text(detail).font(SMALL).color(soft()).w_full().truncate())
+        .child(text(value).font(VALUE).color(t.ink()))
+        .child(text(detail).font(SMALL).color(t.soft()).w_full().truncate())
 }
 
 /// What to know about the product on show while the pointer is elsewhere.
@@ -676,6 +739,10 @@ fn about(s: &State) -> String {
     }
 }
 
+fn round_feet(feet: f64) -> String {
+    thousands((feet / 100.0).round() as i64 * 100)
+}
+
 fn thousands(n: i64) -> String {
     if n >= 1000 { format!("{},{:03}", n / 1000, n % 1000) } else { n.to_string() }
 }
@@ -683,12 +750,13 @@ fn thousands(n: i64) -> String {
 // ---- the radar picker
 
 fn picker(s: &State, cx: &mut Cx<State>) -> El {
+    let t = s.theme;
     let Some(picker) = &s.picker else { return el() };
     let field = text_input(&picker.query, TextStyle::new(14.5, 450.0))
         .key("search")
         .label("Find a radar")
-        .placeholder("Find a radar by city or ID", soft())
-        .color(ink())
+        .placeholder("Find a radar by city or ID", t.soft())
+        .color(t.ink())
         .w_full()
         .px(14.0)
         .py(12.0)
@@ -697,12 +765,12 @@ fn picker(s: &State, cx: &mut Cx<State>) -> El {
     let mut rows = col().w_full().padding(6.0).gap(1.0);
     let found = s.matches();
     if found.is_empty() {
-        rows = rows.child(text("No radar by that name").font(BODY).color(soft()).px(10.0).py(9.0));
+        rows = rows.child(text("No radar by that name").font(BODY).color(t.soft()).px(10.0).py(9.0));
     }
     for (i, site) in found.into_iter().enumerate() {
         rows = rows.child(site_row(s, site, i == picker.index));
     }
-    let panel = glass(col().w(PANEL_W).child(field).child(el().w_full().h(1.0).fill(white(0.07))).child(rows))
+    let panel = glass(t, col().w(PANEL_W).child(field).child(el().w_full().h(1.0).fill(t.tint(0.07))).child(rows))
         .key("picker")
         .clip_rounded(13.0);
     el().key("picker-layer")
@@ -714,6 +782,7 @@ fn picker(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn site_row(s: &State, site: &'static Site, highlighted: bool) -> El {
+    let t = s.theme;
     let miles = geo::distance_bearing(s.camera.center, site.at).0 / 1609.344;
     row()
         .key(format!("site-{}", site.id))
@@ -725,13 +794,13 @@ fn site_row(s: &State, site: &'static Site, highlighted: bool) -> El {
         .gap(8.0)
         .items_center()
         .radius(8.0)
-        .fill(white(if highlighted { 0.08 } else { 0.0 }))
-        .hover(white(0.05))
+        .fill(t.tint(if highlighted { 0.08 } else { 0.0 }))
+        .hover(t.tint(0.05))
         .on_press(move |s: &mut State| s.open_site(site))
-        .child(text(site.name).font(STRONG).color(ink()))
-        .child(text(site.id).font(SMALL).color(soft()))
+        .child(text(site.name).font(STRONG).color(t.ink()))
+        .child(text(site.id).font(SMALL).color(t.soft()))
         .child(spacer())
-        .child(text(format!("{} mi", thousands(miles.round() as i64))).font(SMALL).color(soft()))
+        .child(text(format!("{} mi", thousands(miles.round() as i64))).font(SMALL).color(t.soft()))
 }
 
 // ---- states for headless snapshots
@@ -746,6 +815,11 @@ pub const SCENES: &[Scene] = &[
     ("tilt", |s| s.tilt = 1.8),
     ("here", |s| s.here = Some(geo::Point::from_lat_lon(36.53, -87.36))),
     ("national", |s| (s.national, s.camera) = (true, geo::country(s.size))),
+    ("light", |s| s.theme = Theme::Light),
+    ("measure", |s| {
+        let to = geo::destination(s.site.at, 120_000.0, 118.0);
+        s.measure = Some(crate::Measure { from: Some(s.site.at), to: Some(to), grip: None });
+    }),
     ("raw", |s| s.smooth = false),
     ("warnings", |s| s.list_open = true),
     ("picker", |s| s.picker = Some(crate::Picker { query: Default::default(), index: 0 })),

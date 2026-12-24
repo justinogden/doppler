@@ -13,6 +13,7 @@ mod mosaic;
 mod net;
 mod palette;
 mod sweep;
+mod theme;
 mod ui;
 
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use rune::{App, AppHandle, AppSpec, ColorScheme, Drag, Key, KeyEvent, MagnifyEvent, Phase, PointerEvent, TextEdit, Titlebar, Tx, WheelEvent};
+use rune::{App, AppHandle, AppSpec, Cursor, Drag, Key, KeyEvent, MagnifyEvent, Phase, PointerEvent, TextEdit, Titlebar, Tx, WheelEvent};
 
 use alerts::Warning;
 use geo::{Camera, Flight, Point, SITES, Site};
@@ -28,6 +29,7 @@ use location::Locator;
 use mosaic::Mosaic;
 use palette::{Moment, Product};
 use sweep::{Scan, Sweep, same_tilt};
+use theme::Theme;
 
 const FADE_SECONDS: f64 = 0.35;
 /// A sweep older than this is no longer live: volumes finish within about 10 minutes.
@@ -60,6 +62,21 @@ pub enum Motion {
     Storm([f32; 2]),
     /// The wind the radar measures at storm height, which storms roughly follow.
     Wind([f32; 2]),
+}
+
+/// Two points being measured between. The second follows the pointer until it's set.
+#[derive(Default)]
+pub struct Measure {
+    pub from: Option<Point>,
+    pub to: Option<Point>,
+    /// The end being dragged.
+    pub grip: Option<End>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum End {
+    From,
+    To,
 }
 
 /// The radar search, open over the map.
@@ -116,6 +133,8 @@ pub struct State {
     pub selected: Option<String>,
     pub list_open: bool,
     pub picker: Option<Picker>,
+    pub measure: Option<Measure>,
+    pub theme: Theme,
 
     pub here: Option<Point>,
     pub locating: bool,
@@ -135,7 +154,7 @@ struct DragTrack {
 
 impl State {
     fn new() -> Self {
-        let site = saved_site().unwrap_or_else(|| geo::site("KTLX").expect("KTLX is embedded"));
+        let site = saved(SITE_FILE).and_then(|id| geo::site(&id)).unwrap_or_else(|| geo::site("KTLX").expect("KTLX is embedded"));
         Self {
             now: 0.0,
             size: [0.0; 2],
@@ -169,6 +188,8 @@ impl State {
             selected: None,
             list_open: false,
             picker: None,
+            measure: None,
+            theme: saved_theme(),
             here: None,
             locating: false,
             notice: None,
@@ -270,6 +291,14 @@ impl State {
         self.show_frame(next);
         let rest = if next + 1 >= count { LOOP_REST_SECONDS } else { LOOP_FRAME_SECONDS };
         self.next_frame = Some(self.now + rest);
+    }
+
+    pub fn toggle_theme(&mut self, tx: &mut Tx) {
+        self.theme = self.theme.other();
+        tx.set_color_scheme(self.theme.scheme());
+        if self.feed.is_some() {
+            save(THEME_FILE, self.theme.id());
+        }
     }
 
     // ---- the whole country
@@ -455,7 +484,8 @@ impl State {
     }
 
     pub fn notice(&self) -> Option<&'static str> {
-        self.notice.map(|n| n.0)
+        let empty = self.measure.as_ref().is_some_and(|m| m.from.is_none());
+        self.notice.map(|n| n.0).or(empty.then_some("Click two points to measure between them"))
     }
 
     pub fn radar_opacity(&self) -> f32 {
@@ -533,7 +563,7 @@ impl State {
         self.ask();
         // Tests have no feed, and must leave the user's radar alone.
         if self.feed.is_some() {
-            save_site(site);
+            save(SITE_FILE, site.id);
         }
     }
 
@@ -567,16 +597,88 @@ impl State {
     }
 
     fn site_at(&self, at: [f32; 2]) -> Option<&'static Site> {
-        let away = |s: &Site| {
-            let p = self.camera.project(s.at, self.size);
-            (p[0] - at[0]).hypot(p[1] - at[1])
-        };
+        let away = |s: &Site| self.away(s.at, at);
         SITES.iter().filter(|s| away(s) < 10.0).min_by(|a, b| away(a).total_cmp(&away(b)))
+    }
+
+    // ---- measuring
+
+    pub fn toggle_measure(&mut self) {
+        self.picker = None;
+        self.measure = if self.measure.is_some() { None } else { Some(Measure::default()) };
+    }
+
+    /// The points being measured between.
+    pub fn measured(&self) -> Option<(Point, Point)> {
+        let m = self.measure.as_ref()?;
+        Some((m.from?, m.to.or_else(|| self.pointer.map(|at| self.snap(at)))?))
+    }
+
+    /// The ground at a point on the map, or the radar or user's location it's close to.
+    fn snap(&self, at: [f32; 2]) -> Point {
+        let here = self.here.filter(|&p| self.away(p, at) < 10.0);
+        here.or_else(|| self.site_at(at).map(|s| s.at)).unwrap_or_else(|| self.camera.unproject(at, self.size))
+    }
+
+    fn away(&self, p: Point, at: [f32; 2]) -> f32 {
+        let [x, y] = self.camera.project(p, self.size);
+        (x - at[0]).hypot(y - at[1])
+    }
+
+    /// The end of the measurement close enough to `at` to take hold of.
+    fn end_at(&self, at: [f32; 2]) -> Option<End> {
+        const REACH: f32 = 14.0;
+        let m = self.measure.as_ref()?;
+        let away = |p: Option<Point>| p.map_or(f32::INFINITY, |p| self.away(p, at));
+        let (from, to) = (away(m.from), away(m.to));
+        if from.min(to) > REACH { None } else { Some(if to <= from { End::To } else { End::From }) }
+    }
+
+    pub fn measuring_cursor(&self) -> Option<Cursor> {
+        let gripping = self.measure.as_ref()?.grip.is_some();
+        let over = self.pointer.and_then(|at| self.end_at(at)).is_some();
+        Some(if gripping { Cursor::Grabbing } else if over { Cursor::Grab } else { Cursor::Crosshair })
+    }
+
+    /// Drags an end of the measurement, or a new one out from the first point. Anything else is
+    /// left to pan the map.
+    fn drag_measure(&mut self, phase: Phase, at: [f32; 2]) -> bool {
+        let (ground, end) = (self.snap(at), self.end_at(at));
+        let together = self.measured().is_some_and(|(from, to)| self.away(from, self.camera.project(to, self.size)) < 4.0);
+        let Some(m) = &mut self.measure else { return false };
+        match phase {
+            Phase::Down if m.from.is_none() => *m = Measure { from: Some(ground), to: Some(ground), grip: Some(End::To) },
+            Phase::Down => m.grip = end,
+            Phase::Move => match m.grip {
+                Some(End::From) => m.from = Some(ground),
+                Some(End::To) => m.to = Some(ground),
+                None => return false,
+            },
+            Phase::Up => {
+                let gripped = m.grip.take().is_some();
+                // A click rather than a drag: the second point is still to come.
+                if gripped && together {
+                    m.to = None;
+                }
+                return gripped;
+            }
+        }
+        if m.grip.is_some() {
+            self.pointer = Some(at);
+        }
+        self.measure.as_ref().is_some_and(|m| m.grip.is_some())
     }
 
     fn click(&mut self, at: [f32; 2], clicks: u32) {
         let ground = self.camera.unproject(at, self.size);
-        if clicks == 2 {
+        let snapped = self.snap(at);
+        if let Some(m) = &mut self.measure {
+            // With both points set, a click starts over from there.
+            *m = match m.to {
+                None => Measure { to: Some(snapped), ..std::mem::take(m) },
+                Some(_) => Measure { from: Some(snapped), ..Measure::default() },
+            };
+        } else if clicks == 2 {
             let mut to = self.camera;
             to.zoom_about(1.0, at, self.size);
             self.fly(to);
@@ -596,6 +698,10 @@ impl State {
     pub fn on_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
         tx.instant();
         let at = [d.x, d.y];
+        if self.drag_measure(d.phase, at) {
+            (self.flight, self.zooming, self.drift) = (None, None, None);
+            return;
+        }
         match d.phase {
             Phase::Down => {
                 (self.flight, self.zooming, self.drift) = (None, None, None);
@@ -734,8 +840,10 @@ impl State {
                 " " => self.toggle_play(tx),
                 "d" => self.unfold = !self.unfold,
                 "l" => self.locate(),
+                "m" => self.toggle_measure(),
                 "n" => self.toggle_national(),
                 "s" => self.smooth = !self.smooth,
+                "t" => self.toggle_theme(tx),
                 "w" => self.list_open = !self.list_open,
                 "0" => {
                     let home = self.home();
@@ -750,6 +858,7 @@ impl State {
             Key::Up if !self.national => self.step_tilt(1),
             Key::Down if !self.national => self.step_tilt(-1),
             Key::Escape if self.picker.is_some() => self.picker = None,
+            Key::Escape if self.measure.is_some() => self.measure = None,
             Key::Escape if self.selected.is_some() => self.selected = None,
             Key::Escape if self.list_open => self.list_open = false,
             _ => return false,
@@ -823,19 +932,26 @@ impl State {
     }
 }
 
-fn site_file() -> Option<PathBuf> {
-    Some(rune::dirs::AppDirs::new("doppler")?.data().join("site"))
+const SITE_FILE: &str = "site";
+const THEME_FILE: &str = "theme";
+
+fn file(name: &str) -> Option<PathBuf> {
+    Some(rune::dirs::AppDirs::new("doppler")?.data().join(name))
 }
 
-fn saved_site() -> Option<&'static Site> {
-    geo::site(std::fs::read_to_string(site_file()?).ok()?.trim())
+fn saved(name: &str) -> Option<String> {
+    Some(std::fs::read_to_string(file(name)?).ok()?.trim().to_owned())
 }
 
-/// Remembers the radar for the next launch. Losing it costs only a trip back to the default.
-fn save_site(site: &Site) {
-    if let Some(file) = site_file() {
+fn saved_theme() -> Theme {
+    saved(THEME_FILE).and_then(|id| Theme::from_id(&id)).unwrap_or(Theme::Dark)
+}
+
+/// Remembers a choice for the next launch. Losing it costs only a trip back to the default.
+fn save(name: &str, value: &str) {
+    if let Some(file) = file(name) {
         file.parent().map(std::fs::create_dir_all);
-        std::fs::write(file, site.id).ok();
+        std::fs::write(file, value).ok();
     }
 }
 
@@ -866,7 +982,7 @@ fn main() {
     };
     let app = App::new(spec)
         .titlebar(Titlebar::new(52.0).traffic_lights(20.0, 19.0))
-        .color_scheme(ColorScheme::Dark)
+        .color_scheme(saved_theme().scheme())
         .standard_menus()
         .compositor(gpu::Map::default())
         .settle_ready(Duration::from_secs(20), |s: &State| {
@@ -941,6 +1057,39 @@ mod tests {
         s.update_view();
         assert!(!s.national);
         assert_eq!(s.site.id, "KAMX");
+    }
+
+    #[test]
+    fn measuring_takes_two_clicks_or_a_drag_and_its_ends_can_be_moved() {
+        let mut s = State::new();
+        s.size = [1280.0, 820.0];
+        s.camera = Camera::around(Point::from_lat_lon(39.0, -98.0), 200_000.0, s.size);
+        s.toggle_measure();
+        let press = |s: &mut State, from: [f32; 2], to: [f32; 2]| {
+            s.drag_measure(Phase::Down, from);
+            s.drag_measure(Phase::Move, to);
+            if !s.drag_measure(Phase::Up, to) {
+                s.click(to, 1);
+            }
+        };
+        let ends = |s: &State| {
+            let m = s.measure.as_ref().unwrap();
+            [m.from, m.to].map(|p| p.map(|p| s.camera.project(p, s.size).map(f32::round)))
+        };
+
+        // A hand moves a little during a click.
+        press(&mut s, [500.0, 300.0], [502.0, 301.0]);
+        assert_eq!(ends(&s), [Some([500.0, 300.0]), None]);
+        press(&mut s, [800.0, 420.0], [800.0, 420.0]);
+        assert_eq!(ends(&s), [Some([500.0, 300.0]), Some([800.0, 420.0])]);
+        press(&mut s, [800.0, 420.0], [900.0, 240.0]);
+        assert_eq!(ends(&s), [Some([500.0, 300.0]), Some([900.0, 240.0])]);
+
+        press(&mut s, [400.0, 500.0], [400.0, 500.0]);
+        assert_eq!(ends(&s), [Some([400.0, 500.0]), None], "a click starts over");
+        s.measure = Some(Measure::default());
+        press(&mut s, [400.0, 500.0], [600.0, 550.0]);
+        assert_eq!(ends(&s), [Some([400.0, 500.0]), Some([600.0, 550.0])]);
     }
 
     #[test]
