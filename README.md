@@ -28,7 +28,7 @@ To release, set the version in `Cargo.toml`, push to `main`, then push a matchin
 | Click the star, or press F | Show favorite locations |
 | ↑, ↓, then Enter | Move through favorites, or save this view |
 | Enter, while naming a favorite | Save it |
-| Delete | Remove the highlighted favorite, after confirming |
+| Delete | Remove the highlighted favorite, after confirming. ←/→ choose Cancel or Delete |
 | ⌘D | Save this view as a favorite |
 | Esc | Leave the name or delete prompt, or close favorites |
 | Click a warning | Read it |

@@ -78,6 +78,8 @@ pub struct FavoritesPanel {
     pub naming: bool,
     /// The favorite waiting on a delete confirmation.
     pub confirm_delete: Option<usize>,
+    /// Which confirmation button is highlighted: Cancel, then Delete.
+    pub confirm_choice: usize,
 }
 
 /// A row the ⌘K switcher can land on.
@@ -589,7 +591,7 @@ impl State {
 
     pub fn open_favorites(&mut self, tx: &mut Tx) {
         self.picker = None;
-        self.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None });
+        self.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
         tx.focus_when_shown("favorites-menu", false);
     }
 
@@ -613,13 +615,13 @@ impl State {
         let mut name = TextEdit::default();
         name.replace_text(favorites::suggested_name(self.camera, self.site, self.national));
         name.focused = true;
-        self.favorites_panel = Some(FavoritesPanel { name, index: 0, naming: true, confirm_delete: None });
+        self.favorites_panel = Some(FavoritesPanel { name, index: 0, naming: true, confirm_delete: None, confirm_choice: 0 });
     }
 
     /// Leaves the name prompt and puts the menu back, with Save this view highlighted.
     fn cancel_save_favorite(&mut self) {
         if let Some(panel) = &mut self.favorites_panel {
-            (panel.naming, panel.name, panel.index, panel.confirm_delete) = (false, TextEdit::default(), 0, None);
+            (panel.naming, panel.name, panel.index, panel.confirm_delete, panel.confirm_choice) = (false, TextEdit::default(), 0, None, 0);
         }
     }
 
@@ -627,13 +629,13 @@ impl State {
         if index < self.favorites.len()
             && let Some(panel) = &mut self.favorites_panel
         {
-            panel.confirm_delete = Some(index);
+            (panel.confirm_delete, panel.confirm_choice) = (Some(index), 0);
         }
     }
 
     pub fn cancel_delete_favorite(&mut self) {
         if let Some(panel) = &mut self.favorites_panel {
-            panel.confirm_delete = None;
+            (panel.confirm_delete, panel.confirm_choice) = (None, 0);
         }
     }
 
@@ -648,7 +650,7 @@ impl State {
         let name = favorites::clip_name(panel.name.text.clone());
         let name = if name.is_empty() { favorites::suggested_name(self.camera, self.site, self.national) } else { name };
         favorites::remember(&mut self.favorites, Favorite::capture(name, self.camera, self.site, self.national));
-        self.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None });
+        self.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
         self.persist_favorites();
     }
 
@@ -960,7 +962,10 @@ impl State {
         match key {
             Key::Down if !naming && !confirming => self.favorites_panel.as_mut().unwrap().index = (index + 1).min(last),
             Key::Up if !naming && !confirming => self.favorites_panel.as_mut().unwrap().index = index.saturating_sub(1),
-            Key::Left | Key::Right | Key::Up | Key::Down if naming || confirming => {}
+            Key::Left if confirming => self.favorites_panel.as_mut().unwrap().confirm_choice = 0,
+            Key::Right if confirming => self.favorites_panel.as_mut().unwrap().confirm_choice = 1,
+            Key::Up | Key::Down if naming || confirming => {}
+            Key::Left | Key::Right if naming => {}
             Key::Left | Key::Right => {}
             Key::Backspace | Key::Delete if naming => return false,
             Key::Backspace | Key::Delete if confirming => {}
@@ -969,6 +974,7 @@ impl State {
             Key::Escape if confirming => self.cancel_delete_favorite(),
             Key::Escape if naming => self.cancel_save_favorite(),
             Key::Escape => self.favorites_panel = None,
+            Key::Enter if confirming && self.favorites_panel.as_ref().is_some_and(|p| p.confirm_choice == 0) => self.cancel_delete_favorite(),
             Key::Enter if confirming => self.confirm_delete_favorite(),
             Key::Enter if naming => self.save_favorite(),
             Key::Enter if index == 0 => self.start_naming_favorite(),
@@ -1165,7 +1171,7 @@ mod tests {
         let mut s = State::new();
         s.favorites.clear();
         place(&mut s, geo::site("KTLX").unwrap());
-        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: true, confirm_delete: None });
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: true, confirm_delete: None, confirm_choice: 0 });
         s.favorites_panel.as_mut().unwrap().name.replace_text("Home");
         s.save_favorite();
         assert_eq!(s.favorites.len(), 1);
@@ -1197,7 +1203,7 @@ mod tests {
         s.size = [1280.0, 820.0];
         s.camera = geo::country(s.size);
         s.national = true;
-        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: true, confirm_delete: None });
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: true, confirm_delete: None, confirm_choice: 0 });
         s.favorites_panel.as_mut().unwrap().name.replace_text("United States");
         s.save_favorite();
         place(&mut s, geo::site("KTLX").unwrap());
@@ -1251,7 +1257,7 @@ mod tests {
         place(&mut s, geo::site("KTLX").unwrap());
         s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
         s.favorites.push(Favorite::capture("Work", s.camera, s.site, false));
-        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None });
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
         s.tilts = vec![0.5, 1.8];
         s.tilt = 0.5;
         assert!(press(&mut s, Key::Down));
@@ -1272,7 +1278,7 @@ mod tests {
         let mut s = State::new();
         s.favorites.clear();
         place(&mut s, geo::site("KTLX").unwrap());
-        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None });
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
         assert!(press(&mut s, Key::Enter));
         let panel = s.favorites_panel.as_ref().unwrap();
         assert!(panel.naming);
@@ -1287,7 +1293,7 @@ mod tests {
         place(&mut s, geo::site("KTLX").unwrap());
         let miami = geo::site("KAMX").unwrap();
         s.favorites.push(Favorite::capture("Miami", Camera::around(miami.at, 90_000.0, s.size), miami, false));
-        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 1, naming: false, confirm_delete: None });
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 1, naming: false, confirm_delete: None, confirm_choice: 0 });
         assert!(press(&mut s, Key::Enter));
         assert!(s.favorites_panel.is_none());
         assert_eq!(s.site.id, "KAMX");
@@ -1348,21 +1354,49 @@ mod tests {
         place(&mut s, geo::site("KTLX").unwrap());
         s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
         s.favorites.push(Favorite::capture("Work", s.camera, s.site, false));
-        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None });
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
         assert!(press(&mut s, Key::Delete));
         assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none(), "Save this view ignores Delete");
         assert_eq!(s.favorites.len(), 2);
         press(&mut s, Key::Down);
         assert!(press(&mut s, Key::Backspace));
         assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_delete, Some(0));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 0, "Cancel is the safe default");
         assert_eq!(s.favorites.len(), 2, "the favorite stays until the prompt is confirmed");
         assert!(press(&mut s, Key::Escape));
         assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
         assert_eq!(s.favorites.len(), 2);
         assert!(press(&mut s, Key::Delete));
         assert!(press(&mut s, Key::Enter));
+        assert_eq!(s.favorites.len(), 2, "Enter on Cancel leaves the favorite");
+        assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
+        assert!(press(&mut s, Key::Delete));
+        assert!(press(&mut s, Key::Right));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
+        assert!(press(&mut s, Key::Left));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 0);
+        assert!(press(&mut s, Key::Right));
+        assert!(press(&mut s, Key::Enter));
         assert_eq!(s.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Work"]);
         assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
+    }
+
+    #[test]
+    fn confirmation_arrows_and_enter_stay_in_the_dialog() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 1, naming: false, confirm_delete: None, confirm_choice: 0 });
+        s.tilts = vec![0.5, 1.8];
+        s.tilt = 0.5;
+        s.ask_delete_favorite(0);
+        assert!(s.favorites_holds_key(&Key::Left) && s.favorites_holds_key(&Key::Right) && s.favorites_holds_key(&Key::Enter));
+        assert!(press(&mut s, Key::Right) && press(&mut s, Key::Up) && press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
+        assert_eq!(s.tilt, 0.5);
+        assert!(s.at_newest());
+        assert_eq!(s.favorites.len(), 1);
     }
 
     #[test]

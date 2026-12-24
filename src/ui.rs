@@ -809,8 +809,8 @@ fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
                     .w_full()
                     .padding(6.0)
                     .gap(1.0)
-                    .child(confirm_button("cancel-delete", "Cancel", false, State::cancel_delete_favorite))
-                    .child(confirm_button("confirm-delete", "Delete", true, State::confirm_delete_favorite)),
+                    .child(confirm_button("cancel-delete", "Cancel", false, panel.confirm_choice == 0, State::cancel_delete_favorite))
+                    .child(confirm_button("confirm-delete", "Delete", true, panel.confirm_choice == 1, State::confirm_delete_favorite)),
             );
     } else if panel.naming {
         let field = text_input(&panel.name, TextStyle::new(14.5, 450.0))
@@ -824,7 +824,7 @@ fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
             .max_len(favorites::NAME_LIMIT)
             .single_line()
             .on_edit(|s: &mut State| {
-                &mut s.favorites_panel.get_or_insert_with(|| crate::FavoritesPanel { name: Default::default(), index: 0, naming: true, confirm_delete: None }).name
+                &mut s.favorites_panel.get_or_insert_with(|| crate::FavoritesPanel { name: Default::default(), index: 0, naming: true, confirm_delete: None, confirm_choice: 0 }).name
             })
             .on_input_key(|s: &mut State, e, tx: &mut Tx| match e.key {
                 rune::Key::Enter | rune::Key::Escape => s.on_favorites_key(e, tx),
@@ -915,7 +915,7 @@ fn favorite_row(favorite: &Favorite, index: usize, highlighted: bool) -> El {
         )
 }
 
-fn confirm_button(key: &'static str, name: &'static str, danger: bool, press: fn(&mut State)) -> El {
+fn confirm_button(key: &'static str, name: &'static str, danger: bool, highlighted: bool, press: fn(&mut State)) -> El {
     row()
         .key(key)
         .role("button")
@@ -925,7 +925,7 @@ fn confirm_button(key: &'static str, name: &'static str, danger: bool, press: fn
         .items_center()
         .justify_center()
         .radius(8.0)
-        .fill(white(if danger { 0.08 } else { 0.0 }))
+        .fill(white(if highlighted { 0.12 } else { 0.0 }))
         .hover(white(0.05))
         .focusable(true)
         .on_press(move |s: &mut State| press(s))
@@ -953,16 +953,16 @@ pub const SCENES: &[Scene] = &[
     }),
     ("favorites", |s| {
         s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false), Favorite::capture("United States", geo::country(s.size), s.site, true)];
-        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 0, naming: false, confirm_delete: None });
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 0, naming: false, confirm_delete: None, confirm_choice: 0 });
     }),
     ("favorite-name", |s| {
         let mut name = rune::TextEdit::default();
         name.replace_text("Oklahoma City");
-        s.favorites_panel = Some(crate::FavoritesPanel { name, index: 0, naming: true, confirm_delete: None });
+        s.favorites_panel = Some(crate::FavoritesPanel { name, index: 0, naming: true, confirm_delete: None, confirm_choice: 0 });
     }),
     ("favorite-delete", |s| {
         s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false)];
-        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 1, naming: false, confirm_delete: Some(0) });
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 1, naming: false, confirm_delete: Some(0), confirm_choice: 0 });
     }),
 ];
 
