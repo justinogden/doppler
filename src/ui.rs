@@ -799,7 +799,20 @@ fn favorite_detail(favorite: &Favorite) -> String {
 fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
     let Some(panel) = &s.favorites_panel else { return el() };
     let mut body = col().w(PANEL_W);
-    if panel.naming {
+    if let Some(index) = panel.confirm_delete {
+        let name = s.favorites.get(index).map(|f| f.name.as_str()).unwrap_or("this favorite");
+        body = body
+            .child(text(format!("Delete {name}?")).font(STRONG).color(ink()).px(16.0).py(12.0))
+            .child(el().w_full().h(1.0).fill(white(0.07)))
+            .child(
+                row()
+                    .w_full()
+                    .padding(6.0)
+                    .gap(1.0)
+                    .child(confirm_button("cancel-delete", "Cancel", false, State::cancel_delete_favorite))
+                    .child(confirm_button("confirm-delete", "Delete", true, State::confirm_delete_favorite)),
+            );
+    } else if panel.naming {
         let field = text_input(&panel.name, TextStyle::new(14.5, 450.0))
             .key("favorite-name")
             .label("Name this favorite")
@@ -809,9 +822,15 @@ fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
             .px(14.0)
             .py(12.0)
             .max_len(favorites::NAME_LIMIT)
+            .single_line()
             .on_edit(|s: &mut State| {
-                &mut s.favorites_panel.get_or_insert_with(|| crate::FavoritesPanel { name: Default::default(), index: 0, naming: true }).name
+                &mut s.favorites_panel.get_or_insert_with(|| crate::FavoritesPanel { name: Default::default(), index: 0, naming: true, confirm_delete: None }).name
             })
+            .on_input_key(|s: &mut State, e, tx: &mut Tx| match e.key {
+                rune::Key::Enter | rune::Key::Escape => s.on_favorites_key(e, tx),
+                _ => false,
+            })
+            .on_submit(|s: &mut State, _: &mut Tx| s.save_favorite())
             .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx));
         body = body.child(field).child(el().w_full().h(1.0).fill(white(0.07))).child(
             row()
@@ -891,9 +910,27 @@ fn favorite_row(favorite: &Favorite, index: usize, highlighted: bool) -> El {
                 .justify_center()
                 .radius(6.0)
                 .hover(white(0.08))
-                .on_press(move |s: &mut State| s.remove_favorite(index))
+                .on_press(move |s: &mut State| s.ask_delete_favorite(index))
                 .child(text("\u{00d7}").font(STRONG).color(soft())),
         )
+}
+
+fn confirm_button(key: &'static str, name: &'static str, danger: bool, press: fn(&mut State)) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(name)
+        .grow(1.0)
+        .h(34.0)
+        .items_center()
+        .justify_center()
+        .radius(8.0)
+        .fill(white(if danger { 0.08 } else { 0.0 }))
+        .hover(white(0.05))
+        .focusable(true)
+        .on_press(move |s: &mut State| press(s))
+        .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx))
+        .child(text(name).font(STRONG).color(if danger { amber() } else { ink() }))
 }
 
 // ---- states for headless snapshots
@@ -916,12 +953,16 @@ pub const SCENES: &[Scene] = &[
     }),
     ("favorites", |s| {
         s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false), Favorite::capture("United States", geo::country(s.size), s.site, true)];
-        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 0, naming: false });
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 0, naming: false, confirm_delete: None });
     }),
     ("favorite-name", |s| {
         let mut name = rune::TextEdit::default();
         name.replace_text("Oklahoma City");
-        s.favorites_panel = Some(crate::FavoritesPanel { name, index: 0, naming: true });
+        s.favorites_panel = Some(crate::FavoritesPanel { name, index: 0, naming: true, confirm_delete: None });
+    }),
+    ("favorite-delete", |s| {
+        s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false)];
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 1, naming: false, confirm_delete: Some(0) });
     }),
 ];
 
