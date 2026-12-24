@@ -59,4 +59,16 @@ Finding your location needs the bundled app: macOS doesn't offer it to one run w
 `tools/build_basemap.py` rebuilds the map in `assets/` from US Census and Natural Earth data, both in
 the public domain.
 
+## Website
+
+`web/` is the landing page, built with Nuxt.
+
+```sh
+cd web
+pnpm install
+pnpm dev
+```
+
+`pnpm generate` writes a static site to `web/.output/public`.
+
 Do not rely on Doppler as your only source of warnings.
