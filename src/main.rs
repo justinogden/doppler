@@ -659,7 +659,7 @@ impl State {
         if index < self.favorites.len()
             && let Some(panel) = &mut self.favorites_panel
         {
-            (panel.confirm_delete, panel.confirm_choice) = (Some(index), 0);
+            (panel.confirm_delete, panel.confirm_choice) = (Some(index), 1);
         }
     }
 
@@ -1510,21 +1510,21 @@ mod tests {
         press(&mut s, Key::Down);
         assert!(press(&mut s, Key::Backspace));
         assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_delete, Some(0));
-        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 0, "Cancel is the safe default");
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1, "Delete is highlighted by default");
         assert_eq!(s.favorites.len(), 2, "the favorite stays until the prompt is confirmed");
         assert!(press(&mut s, Key::Escape));
         assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
         assert_eq!(s.favorites.len(), 2);
         assert!(press(&mut s, Key::Delete));
+        assert!(press(&mut s, Key::Left));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 0);
         assert!(press(&mut s, Key::Enter));
         assert_eq!(s.favorites.len(), 2, "Enter on Cancel leaves the favorite");
         assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
         assert!(press(&mut s, Key::Delete));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
         assert!(press(&mut s, Key::Right));
         assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
-        assert!(press(&mut s, Key::Left));
-        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 0);
-        assert!(press(&mut s, Key::Right));
         assert!(press(&mut s, Key::Enter));
         assert_eq!(s.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Work"]);
         assert!(s.favorites_panel.as_ref().unwrap().confirm_delete.is_none());
@@ -1540,8 +1540,11 @@ mod tests {
         s.tilts = vec![0.5, 1.8];
         s.tilt = 0.5;
         s.ask_delete_favorite(0);
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
         assert!(s.favorites_holds_key(&Key::Left) && s.favorites_holds_key(&Key::Right) && s.favorites_holds_key(&Key::Enter));
-        assert!(press(&mut s, Key::Right) && press(&mut s, Key::Up) && press(&mut s, Key::Down));
+        assert!(press(&mut s, Key::Left) && press(&mut s, Key::Up) && press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 0);
+        assert!(press(&mut s, Key::Right));
         assert_eq!(s.favorites_panel.as_ref().unwrap().confirm_choice, 1);
         assert_eq!(s.tilt, 0.5);
         assert!(s.at_newest());

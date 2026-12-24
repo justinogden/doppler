@@ -1024,7 +1024,7 @@ pub const SCENES: &[Scene] = &[
     }),
     ("favorite-delete", |s| {
         s.favorites = vec![Favorite::capture("Home", s.camera, s.site, false)];
-        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 1, naming: false, confirm_delete: Some(0), confirm_choice: 0 });
+        s.favorites_panel = Some(crate::FavoritesPanel { name: Default::default(), index: 1, naming: false, confirm_delete: Some(0), confirm_choice: 1 });
     }),
     ("favorites-light", |s| {
         s.theme = Theme::Light;
