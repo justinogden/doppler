@@ -198,7 +198,7 @@ fn event_key(vtec: &str) -> Option<String> {
 
 fn tags(p: &Parameters) -> Vec<String> {
     let first = |values: &[String]| values.first().map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty());
-    let number = |text: &str| text.trim_start_matches(|c: char| !c.is_ascii_digit()).split_whitespace().next()?.parse::<f32>().ok().filter(|n| *n > 0.0);
+    let number = |text: &str| text.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.').split_whitespace().next()?.parse::<f32>().ok().filter(|n| *n > 0.0);
     let mut out = Vec::new();
     for threat in [&p.tornado_damage_threat, &p.thunderstorm_damage_threat] {
         out.extend(first(threat).map(|t| format!("{} threat", capitalize(&t))));
@@ -247,6 +247,14 @@ mod tests {
         assert_eq!(w[1].tags, ["Tornado possible", "60 mph wind"], "a zero hail size is not a hazard");
         let [east, north] = w[1].motion.unwrap();
         assert!((east - 18.0).abs() < 0.1 && north.abs() < 0.1, "a storm from the west moves east: {east} {north}");
+    }
+
+    #[test]
+    fn hail_under_an_inch_keeps_its_decimal_point() {
+        for size in [".75", "0.75", "Up to .75"] {
+            let w = parse(&JSON.replace("0.00", size)).unwrap();
+            assert_eq!(w[1].tags.last().unwrap(), "0.75\u{2033} hail", "from {size:?}");
+        }
     }
 
     #[test]
