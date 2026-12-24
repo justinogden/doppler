@@ -26,7 +26,9 @@ To release, set the version in `Cargo.toml`, push to `main`, then push a matchin
 | Pinch, turn a mouse wheel, or hold ⌘ and scroll | Zoom |
 | Click a dot, or press ⌘K | Change radar, or jump to a favorite |
 | Click the star, or press F | Show favorite locations |
+| ↑, ↓, then Enter | Move through favorites, or save this view |
 | ⌘D | Save this view as a favorite |
+| Esc | Leave the name prompt, or close favorites |
 | Click a warning | Read it |
 | 1, 2, 3, 4 | Reflectivity, velocity, storm-relative velocity, correlation coefficient |
 | Space | Play or pause the past hour |

@@ -585,26 +585,40 @@ impl State {
 
     // ---- favorite locations
 
-    pub fn open_favorites(&mut self) {
+    pub fn open_favorites(&mut self, tx: &mut Tx) {
         self.picker = None;
         self.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false });
+        tx.focus_when_shown("favorites-menu", false);
     }
 
-    pub fn toggle_favorites(&mut self) {
+    pub fn toggle_favorites(&mut self, tx: &mut Tx) {
         if self.favorites_panel.is_some() {
             self.favorites_panel = None;
         } else {
-            self.open_favorites();
+            self.open_favorites(tx);
         }
     }
 
     /// Asks for a name, filled with a nearby city or the radar.
     pub fn begin_save_favorite(&mut self, tx: &mut Tx) {
+        self.start_naming_favorite();
+        tx.focus("favorite-name", false);
+        tx.focus_when_shown("favorite-name", false);
+    }
+
+    fn start_naming_favorite(&mut self) {
         self.picker = None;
         let mut name = TextEdit::default();
         name.replace_text(favorites::suggested_name(self.camera, self.site, self.national));
+        name.focused = true;
         self.favorites_panel = Some(FavoritesPanel { name, index: 0, naming: true });
-        tx.focus_when_shown("favorite-name", false);
+    }
+
+    /// Leaves the name prompt and puts the menu back, with Save this view highlighted.
+    fn cancel_save_favorite(&mut self) {
+        if let Some(panel) = &mut self.favorites_panel {
+            (panel.naming, panel.name, panel.index) = (false, TextEdit::default(), 0);
+        }
     }
 
     pub fn save_favorite(&mut self) {
@@ -620,7 +634,7 @@ impl State {
         if index < self.favorites.len() {
             self.favorites.remove(index);
             if let Some(panel) = &mut self.favorites_panel {
-                panel.index = panel.index.min(self.favorites.len().saturating_sub(1));
+                panel.index = panel.index.min(self.favorites.len());
             }
             self.persist_favorites();
         }
@@ -830,6 +844,9 @@ impl State {
         if e.mods.cmd || e.mods.ctrl {
             return false;
         }
+        if self.favorites_panel.is_some() && Self::favorites_nav_key(&e.key) {
+            return self.on_favorites_key(e, tx);
+        }
         let middle = [self.size[0] / 2.0, self.size[1] / 2.0];
         match &e.key {
             Key::Text(t) => match t.as_str() {
@@ -839,7 +856,7 @@ impl State {
                 "4" => self.choose(Product::Correlation),
                 " " => self.toggle_play(tx),
                 "d" => self.unfold = !self.unfold,
-                "f" => self.toggle_favorites(),
+                "f" => self.toggle_favorites(tx),
                 "l" => self.locate(),
                 "n" => self.toggle_national(),
                 "s" => self.smooth = !self.smooth,
@@ -857,13 +874,6 @@ impl State {
             Key::Up if !self.national => self.step_tilt(1),
             Key::Down if !self.national => self.step_tilt(-1),
             Key::Escape if self.picker.is_some() => self.picker = None,
-            Key::Escape if self.favorites_panel.as_ref().is_some_and(|p| p.naming) => {
-                if let Some(panel) = &mut self.favorites_panel {
-                    panel.naming = false;
-                    panel.name = TextEdit::default();
-                }
-            }
-            Key::Escape if self.favorites_panel.is_some() => self.favorites_panel = None,
             Key::Escape if self.selected.is_some() => self.selected = None,
             Key::Escape if self.list_open => self.list_open = false,
             _ => return false,
@@ -891,20 +901,44 @@ impl State {
         true
     }
 
-    pub fn on_favorites_key(&mut self, e: &KeyEvent) -> bool {
+    fn favorites_nav_key(key: &Key) -> bool {
+        matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter | Key::Escape)
+    }
+
+    /// Rows in the favorites menu: Save this view, then each saved place.
+    fn favorites_last(&self) -> usize {
+        self.favorites.len()
+    }
+
+    pub fn on_favorites_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
+        let start_naming = self.favorites_panel.as_ref().is_some_and(|p| !p.naming && p.index == 0) && e.key == Key::Enter;
+        if !self.apply_favorites_key(&e.key) {
+            return false;
+        }
+        if start_naming {
+            tx.focus("favorite-name", false);
+            tx.focus_when_shown("favorite-name", false);
+        } else if e.key == Key::Escape && self.favorites_panel.as_ref().is_some_and(|p| !p.naming) {
+            tx.focus_when_shown("favorites-menu", false);
+        }
+        true
+    }
+
+    /// Moves, activates or backs out of the favorites menu. True when the key belongs to it.
+    fn apply_favorites_key(&mut self, key: &Key) -> bool {
         let Some(panel) = &self.favorites_panel else { return false };
         let (naming, index) = (panel.naming, panel.index);
-        let last = self.favorites.len().saturating_sub(1);
-        match e.key {
+        let last = self.favorites_last();
+        match key {
             Key::Down if !naming => self.favorites_panel.as_mut().unwrap().index = (index + 1).min(last),
             Key::Up if !naming => self.favorites_panel.as_mut().unwrap().index = index.saturating_sub(1),
-            Key::Escape if naming => {
-                let panel = self.favorites_panel.as_mut().unwrap();
-                (panel.naming, panel.name) = (false, TextEdit::default());
-            }
+            Key::Left | Key::Right | Key::Up | Key::Down if naming => {}
+            Key::Left | Key::Right => {}
+            Key::Escape if naming => self.cancel_save_favorite(),
             Key::Escape => self.favorites_panel = None,
             Key::Enter if naming => self.save_favorite(),
-            Key::Enter => self.open_favorite(index),
+            Key::Enter if index == 0 => self.start_naming_favorite(),
+            Key::Enter => self.open_favorite(index - 1),
             _ => return false,
         }
         true
@@ -1170,5 +1204,93 @@ mod tests {
         s.favorites.push(Favorite::capture("Work", s.camera, s.site, false));
         s.remove_favorite(0);
         assert_eq!(s.favorites.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Work"]);
+    }
+
+    fn press(s: &mut State, key: Key) -> bool {
+        s.apply_favorites_key(&key)
+    }
+
+    #[test]
+    fn arrows_move_through_save_and_favorites_without_leaving_the_menu() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites.push(Favorite::capture("Home", s.camera, s.site, false));
+        s.favorites.push(Favorite::capture("Work", s.camera, s.site, false));
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false });
+        s.tilts = vec![0.5, 1.8];
+        s.tilt = 0.5;
+        assert!(press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().index, 1);
+        assert!(press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().index, 2);
+        assert!(press(&mut s, Key::Down));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().index, 2, "the last favorite stays highlighted");
+        assert!(press(&mut s, Key::Up));
+        assert_eq!(s.favorites_panel.as_ref().unwrap().index, 1);
+        assert!(press(&mut s, Key::Left) && press(&mut s, Key::Right));
+        assert_eq!(s.tilt, 0.5, "tilt stays put while the menu is open");
+        assert!(s.at_newest());
+    }
+
+    #[test]
+    fn enter_on_save_this_view_opens_the_name_prompt() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 0, naming: false });
+        assert!(press(&mut s, Key::Enter));
+        let panel = s.favorites_panel.as_ref().unwrap();
+        assert!(panel.naming);
+        assert!(panel.name.focused);
+        assert!(!panel.name.text.is_empty());
+    }
+
+    #[test]
+    fn enter_opens_the_highlighted_favorite() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        let miami = geo::site("KAMX").unwrap();
+        s.favorites.push(Favorite::capture("Miami", Camera::around(miami.at, 90_000.0, s.size), miami, false));
+        s.favorites_panel = Some(FavoritesPanel { name: TextEdit::default(), index: 1, naming: false });
+        assert!(press(&mut s, Key::Enter));
+        assert!(s.favorites_panel.is_none());
+        assert_eq!(s.site.id, "KAMX");
+    }
+
+    #[test]
+    fn escape_leaves_the_name_prompt_then_closes_the_menu() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.start_naming_favorite();
+        assert!(s.favorites_panel.as_ref().unwrap().naming);
+        assert!(press(&mut s, Key::Escape));
+        let panel = s.favorites_panel.as_ref().expect("escape from the prompt returns to the menu");
+        assert!(!panel.naming);
+        assert_eq!(panel.index, 0);
+        assert!(press(&mut s, Key::Escape));
+        assert!(s.favorites_panel.is_none());
+    }
+
+    #[test]
+    fn enter_saves_the_name_prompt() {
+        let mut s = State::new();
+        s.favorites.clear();
+        place(&mut s, geo::site("KTLX").unwrap());
+        s.start_naming_favorite();
+        s.favorites_panel.as_mut().unwrap().name.replace_text("Home");
+        assert!(press(&mut s, Key::Enter));
+        assert_eq!(s.favorites[0].name, "Home");
+        assert!(!s.favorites_panel.as_ref().unwrap().naming);
+    }
+
+    #[test]
+    fn navigation_keys_stay_with_the_favorites_menu() {
+        for key in [Key::Up, Key::Down, Key::Left, Key::Right, Key::Enter, Key::Escape] {
+            assert!(State::favorites_nav_key(&key));
+        }
+        assert!(!State::favorites_nav_key(&Key::Text("f".into())));
     }
 }

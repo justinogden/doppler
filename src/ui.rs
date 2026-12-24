@@ -269,7 +269,7 @@ fn favorites_button(s: &State) -> El {
         .hover(white(0.05))
         .press(white(0.09))
         .focusable(true)
-        .on_press(State::toggle_favorites)
+        .on_press(|s: &mut State, tx: &mut Tx| s.toggle_favorites(tx))
         .child(canvas(Shape::new().stroke_svg(star, 1.2, LineCap::Round, color)).size(14.0, 14.0));
     glass(button).radius(17.0)
 }
@@ -812,7 +812,7 @@ fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
             .on_edit(|s: &mut State| {
                 &mut s.favorites_panel.get_or_insert_with(|| crate::FavoritesPanel { name: Default::default(), index: 0, naming: true }).name
             })
-            .on_key(|s: &mut State, e, _: &mut Tx| s.on_favorites_key(e));
+            .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx));
         body = body.child(field).child(el().w_full().h(1.0).fill(white(0.07))).child(
             row()
                 .key("save-favorite")
@@ -836,10 +836,11 @@ fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
                 .h(40.0)
                 .px(16.0)
                 .items_center()
+                .fill(white(if panel.index == 0 { 0.08 } else { 0.0 }))
                 .hover(white(0.05))
                 .focusable(true)
                 .on_press(|s: &mut State, tx: &mut Tx| s.begin_save_favorite(tx))
-                .on_key(|s: &mut State, e, _: &mut Tx| s.on_favorites_key(e))
+                .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx))
                 .child(text("Save this view").font(STRONG).color(ink())),
         );
         body = body.child(el().w_full().h(1.0).fill(white(0.07)));
@@ -848,11 +849,11 @@ fn favorites_panel(s: &State, cx: &mut Cx<State>) -> El {
             list = list.child(text("No favorites yet").font(BODY).color(soft()).px(10.0).py(9.0));
         }
         for (i, favorite) in s.favorites.iter().enumerate() {
-            list = list.child(favorite_row(favorite, i, i == panel.index));
+            list = list.child(favorite_row(favorite, i, panel.index == i + 1));
         }
         body = body.child(list);
     }
-    let panel = solid(glass(body)).key("favorites-panel").clip_rounded(13.0);
+    let panel = solid(glass(body)).key("favorites-menu").focusable(true).on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx)).clip_rounded(13.0);
     el().key("favorites-layer")
         .absolute(0.0, 0.0)
         .w_full()
@@ -877,7 +878,7 @@ fn favorite_row(favorite: &Favorite, index: usize, highlighted: bool) -> El {
         .hover(white(0.05))
         .focusable(true)
         .on_press(move |s: &mut State| s.open_favorite(index))
-        .on_key(|s: &mut State, e, _: &mut Tx| s.on_favorites_key(e))
+        .on_key(|s: &mut State, e, tx: &mut Tx| s.on_favorites_key(e, tx))
         .child(text(favorite.name.clone()).font(STRONG).color(ink()).grow(1.0).truncate())
         .child(text(detail).font(SMALL).color(soft()))
         .child(
