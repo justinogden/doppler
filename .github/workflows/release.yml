@@ -1,0 +1,101 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds, signs and notarizes the app, then publishes it once the
+# tests have passed on main for the same commit.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches the app's version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          save-if: false
+
+      - name: Install the certificate
+        env:
+          P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          printf %s "$P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          # The certificate that vouches for ours, in case the export left it out.
+          curl -fsSo "$RUNNER_TEMP/g2.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/g2.cer" -k "$keychain" || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
+          if [ -z "$identity" ]; then
+            echo "::error::APPLE_CERTIFICATE_P12 has no usable Developer ID Application certificate with its private key"
+            exit 1
+          fi
+          echo "APPLE_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build and sign
+        run: tools/mac-app.sh
+
+      - name: Notarize
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          app=target/bundle/Doppler.app
+          zip=target/bundle/doppler-macos-aarch64.app.zip
+          key="$RUNNER_TEMP/key.p8"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$ASC_PRIVATE_KEY" > "$key"
+          auth=(--key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+          xcrun notarytool submit "$zip" "${auth[@]}" --wait --timeout 40m --output-format json | tee "$RUNNER_TEMP/notary.json"
+          if [ "$(jq -r .status "$RUNNER_TEMP/notary.json")" != Accepted ]; then
+            xcrun notarytool log "$(jq -r .id "$RUNNER_TEMP/notary.json")" "${auth[@]}"
+            exit 1
+          fi
+          xcrun stapler staple "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          # Zip it again, now with Apple's ticket inside.
+          rm "$zip"
+          ditto -c -k --keepParent "$app" "$zip"
+
+      - name: Wait for the tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          result=waiting
+          while [ "$result" = waiting ]; do
+            result=$(gh run list --workflow tests.yml --branch main --commit "$GITHUB_SHA" --limit 1 --json status,conclusion \
+              --jq 'if length == 0 then "missing" elif .[0].status == "completed" then .[0].conclusion else "waiting" end')
+            if [ "$result" = waiting ]; then sleep 10; fi
+          done
+          if [ "$result" != success ]; then
+            echo "::error::Tests on main for this commit: $result. Push the commit to main and let them pass, then rerun this job."
+            exit 1
+          fi
+
+      # The website's download button expects this file name.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" target/bundle/doppler-macos-aarch64.app.zip --verify-tag --generate-notes --title "Doppler ${GITHUB_REF_NAME#v}"

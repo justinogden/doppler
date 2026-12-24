@@ -9,12 +9,14 @@ A native Mac app for live NEXRAD radar and National Weather Service warnings, bu
 cargo run --release
 ```
 
-Build `target/bundle/Doppler.app` with Rune's CLI, pinned to the same revision as `Cargo.toml`:
+Build `target/bundle/Doppler.app`:
 
 ```sh
-cargo install --git https://github.com/anomalyco/rune --rev <rev> rune-cli
-rune bundle
+tools/mac-app.sh
 ```
+
+To release, set the version in `Cargo.toml`, push to `main`, then push a matching tag such as
+`v0.1.0`. GitHub signs, notarizes and publishes the app.
 
 ## Use it
 
